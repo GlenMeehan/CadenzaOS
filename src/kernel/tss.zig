@@ -56,7 +56,7 @@ pub const TSS = packed struct {
 /// interrupt stack, and the I/O permission bitmap is disabled.
 pub fn init() void {
     const tss_ptr =
-    @as(*volatile TSS, @ptrFromInt(memory.physToVirt(TSS_PHYS_ADDR)));
+        @as(*volatile TSS, @ptrFromInt(memory.physToVirt(TSS_PHYS_ADDR)));
 
     tss_ptr.* = TSS{};
 
@@ -65,4 +65,12 @@ pub fn init() void {
 
     // Disable the I/O permission bitmap.
     tss_ptr.io_map_base = @sizeOf(TSS);
+}
+
+pub fn setKernelStack(top: u64) void {
+    // get the same pointer init() uses
+    // write top into its rsp0 field
+    const tss_ptr =
+        @as(*volatile TSS, @ptrFromInt(memory.physToVirt(TSS_PHYS_ADDR)));
+    tss_ptr.rsp0 = top;
 }
