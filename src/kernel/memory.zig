@@ -126,6 +126,12 @@ pub const PAGE_PRESENT: u64 = 1 << 0;
 /// Page is writable.
 pub const PAGE_WRITABLE: u64 = 1 << 1;
 
+/// Page is accessible from ring 3
+pub const PAGE_USER: u64 = 1 << 2;
+
+/// Used to isolate the physical address (upper bits) from the page table entry (lower bits)
+pub const PAGE_MASK: usize = 0x000FFFFFFFFFF000;
+
 /// Walk the x86_64 four-level paging hierarchy and map a single
 /// 4 KiB page.
 ///
@@ -135,28 +141,30 @@ pub const PAGE_WRITABLE: u64 = 1 << 1;
 /// Hierarchy:
 ///   PML4 -> PDPT -> PD -> PT -> Page
 pub fn mapPage(pml4_phys: usize, virt: usize, phys: usize, flags: u64) !void {
-
-    // Access the active PML4 via the higher-half direct mapping.
     const pml4_virt = physToVirt(pml4_phys);
     const pml4 = @as([*]volatile u64, @ptrFromInt(pml4_virt));
+
+    // Determine if this is a user-space mapping
+    const is_user = (flags & PAGE_USER) != 0;
+    const table_flags = PAGE_PRESENT | PAGE_WRITABLE | (if (is_user) PAGE_USER else 0);
+
+    // Safety check: Prevent user mappings from walking through PDPT index 0 (kernel 2 MiB pages)
+    if (is_user and pml4Index(virt) == 0 and pdptIndex(virt) == 0) {
+        return error.InvalidUserMapping;
+    }
 
     // -------------------------------------------------------------------------
     //  PML4 -> PDPT
     // -------------------------------------------------------------------------
-
     const pml4_idx = pml4Index(virt);
-
     if ((pml4[pml4_idx] & PAGE_PRESENT) == 0) {
-
-        // Allocate a new Page Directory Pointer Table.
         const new_table_phys = bm.allocFrame() orelse return error.OutOfMemory;
-
-        const new_table =
-        @as([*]u8, @ptrFromInt(physToVirt(new_table_phys)));
-
+        const new_table = @as([*]u8, @ptrFromInt(physToVirt(new_table_phys)));
         @memset(new_table[0..4096], 0);
 
-        pml4[pml4_idx] = new_table_phys | PAGE_PRESENT | PAGE_WRITABLE;
+        pml4[pml4_idx] = new_table_phys | table_flags;
+    } else if (is_user) {
+        pml4[pml4_idx] |= PAGE_USER; // Ensure existing entry has the user bit
     }
 
     const pdpt_phys = pml4[pml4_idx] & 0x000FFFFFFFFFF000;
@@ -164,21 +172,18 @@ pub fn mapPage(pml4_phys: usize, virt: usize, phys: usize, flags: u64) !void {
     // -------------------------------------------------------------------------
     //  PDPT -> PD
     // -------------------------------------------------------------------------
-
     const pdpt_virt = physToVirt(pdpt_phys);
     const pdpt = @as([*]volatile u64, @ptrFromInt(pdpt_virt));
-
     const pdpt_idx = pdptIndex(virt);
 
     if ((pdpt[pdpt_idx] & PAGE_PRESENT) == 0) {
         const new_table_phys = bm.allocFrame() orelse return error.OutOfMemory;
-
-        const new_table =
-        @as([*]u8, @ptrFromInt(physToVirt(new_table_phys)));
-
+        const new_table = @as([*]u8, @ptrFromInt(physToVirt(new_table_phys)));
         @memset(new_table[0..4096], 0);
 
-        pdpt[pdpt_idx] = new_table_phys | PAGE_PRESENT | PAGE_WRITABLE;
+        pdpt[pdpt_idx] = new_table_phys | table_flags;
+    } else if (is_user) {
+        pdpt[pdpt_idx] |= PAGE_USER;
     }
 
     const pd_phys = pdpt[pdpt_idx] & 0x000FFFFFFFFFF000;
@@ -186,21 +191,18 @@ pub fn mapPage(pml4_phys: usize, virt: usize, phys: usize, flags: u64) !void {
     // -------------------------------------------------------------------------
     //  PD -> PT
     // -------------------------------------------------------------------------
-
     const pd_virt = physToVirt(pd_phys);
     const pd = @as([*]volatile u64, @ptrFromInt(pd_virt));
-
     const pd_idx = pdIndex(virt);
 
     if ((pd[pd_idx] & PAGE_PRESENT) == 0) {
         const new_table_phys = bm.allocFrame() orelse return error.OutOfMemory;
-
-        const new_table =
-        @as([*]u8, @ptrFromInt(physToVirt(new_table_phys)));
-
+        const new_table = @as([*]u8, @ptrFromInt(physToVirt(new_table_phys)));
         @memset(new_table[0..4096], 0);
 
-        pd[pd_idx] = new_table_phys | PAGE_PRESENT | PAGE_WRITABLE;
+        pd[pd_idx] = new_table_phys | table_flags;
+    } else if (is_user) {
+        pd[pd_idx] |= PAGE_USER;
     }
 
     const pt_phys = pd[pd_idx] & 0x000FFFFFFFFFF000;
@@ -208,10 +210,8 @@ pub fn mapPage(pml4_phys: usize, virt: usize, phys: usize, flags: u64) !void {
     // -------------------------------------------------------------------------
     //  FINAL PAGE-TABLE ENTRY
     // -------------------------------------------------------------------------
-
     const pt_virt = physToVirt(pt_phys);
     const pt = @as([*]volatile u64, @ptrFromInt(pt_virt));
-
     const pt_idx = ptIndex(virt);
 
     pt[pt_idx] = (phys & 0x000FFFFFFFFFF000) | flags;
@@ -227,10 +227,9 @@ pub fn mapPage(pml4_phys: usize, virt: usize, phys: usize, flags: u64) !void {
 /// the updated mapping.
 pub inline fn flushTlb(virt: usize) void {
     asm volatile ("invlpg (%%rax)"
-    :
-    : [virt] "{rax}" (virt)
-    : .{ .memory = true }
-    );
+        :
+        : [virt] "{rax}" (virt),
+        : .{ .memory = true });
 }
 
 // -----------------------------------------------------------------------------
@@ -248,7 +247,7 @@ pub const PAGE_WRITE_THROUGH: u64 = 1 << 3;
 /// Used for APICs and other MMIO regions where CPU caching would
 /// interfere with hardware-visible state changes.
 pub const FLAGS_MMIO =
-PAGE_PRESENT |
-PAGE_WRITABLE |
-PAGE_CACHE_DISABLE |
-PAGE_WRITE_THROUGH;
+    PAGE_PRESENT |
+    PAGE_WRITABLE |
+    PAGE_CACHE_DISABLE |
+    PAGE_WRITE_THROUGH;
