@@ -21,7 +21,8 @@ pub fn createAddressSpace() !usize {
     @memset(pml4_virt[0..512], 0);
 
     // Read current CR3 to get the kernel's active PML4 physical address dynamically
-    const kernel_cr3 = bi.page_table_base & PAGE_MASK;
+    const kernel_cr3 = bi.get().page_table_base & PAGE_MASK;
+    if (kernel_cr3 == 0) return error.NoKernelPml4;
     const kernel_pml4 = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(kernel_cr3)));
 
     // 2. Read the kernel's PML4 and copy its entry 511 into the new PML4, both point at the same PDPT
