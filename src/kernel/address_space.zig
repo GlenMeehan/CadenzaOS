@@ -20,10 +20,10 @@ pub fn createAddressSpace() !usize {
     const pml4_virt = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(pml4_phys)));
     @memset(pml4_virt[0..512], 0);
 
-    // Read current CR3 to get the kernel's active PML4 physical address dynamically
-    const kernel_cr3 = bi.get().page_table_base & PAGE_MASK;
-    if (kernel_cr3 == 0) return error.NoKernelPml4;
-    const kernel_pml4 = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(kernel_cr3)));
+    // Kernel PML4 physical address from boot info, independent of which cr3 is loaded.
+    const kernel_pml4_phys = bi.get().page_table_base & PAGE_MASK;
+    if (kernel_pml4_phys == 0) return error.NoKernelPml4;
+    const kernel_pml4 = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(kernel_pml4_phys)));
 
     // 2. Read the kernel's PML4 and copy its entry 511 into the new PML4, both point at the same PDPT
     pml4_virt[511] = kernel_pml4[511];
@@ -46,4 +46,42 @@ pub fn createAddressSpace() !usize {
     pml4_virt[0] = pdpt_phys | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 
     return pml4_phys;
+}
+
+/// Frees the page-table frames of a process address space (PML4, private
+/// PDPT, page directories, page tables). Shared kernel tables are left alone.
+/// Leaf frames (program code, user stack) are NOT freed here: the task owns them.
+pub fn destroyAddressSpace(pml4_phys: usize) void {
+    const pml4 = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(pml4_phys)));
+
+    // PML4[0] -> private PDPT. PML4[511] is shared with the kernel: never touch it.
+    if ((pml4[0] & PAGE_PRESENT) != 0) {
+        const pdpt_phys = pml4[0] & PAGE_MASK;
+        const pdpt = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(pdpt_phys)));
+
+        // Index 0 is the shared kernel PD: skip it. Start at 1.
+        var i: usize = 1;
+        while (i < 512) : (i += 1) {
+            const pdpt_entry = pdpt[i];
+            if ((pdpt_entry & PAGE_PRESENT) != 0 and (pdpt_entry & (1 << 7)) == 0) {
+                const pd_phys = pdpt_entry & PAGE_MASK;
+                const pd = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(pd_phys)));
+
+                var j: usize = 0;
+                while (j < 512) : (j += 1) {
+                    const pd_entry = pd[j];
+                    if ((pd_entry & PAGE_PRESENT) != 0 and (pd_entry & (1 << 7)) == 0) {
+                        bm.freeFrame(pd_entry & PAGE_MASK);
+                    }
+                }
+                // Free the Page Directory (PD) frame itself
+                bm.freeFrame(pd_phys);
+            }
+        }
+        // Free the process-private PDPT frame itself
+        bm.freeFrame(pdpt_phys);
+    }
+
+    // Free the PML4 frame itself
+    bm.freeFrame(pml4_phys);
 }
