@@ -71,6 +71,38 @@ pub fn mapUserImage(pml4_phys: usize, code_phys: usize, code_frames: usize) !voi
     }
 }
 
+pub const USER_STACK_BASE: usize = 0x40800000;
+pub const USER_STACK_FRAMES: usize = 4;
+pub const USER_STACK_TOP: usize = USER_STACK_BASE + USER_STACK_FRAMES * 4096;
+
+/// Allocates `USER_STACK_FRAMES` contiguous physical frames and maps them
+/// into the user address space starting at `USER_STACK_BASE`.
+/// Returns the physical base address of the allocated stack frames.
+pub fn mapUserStack(pml4_phys: usize) !usize {
+    const stack_phys = bm.allocContiguous(USER_STACK_FRAMES) orelse return error.OutOfMemory;
+    const flags: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+
+    //Zero frames first
+    const stack_virt = @as([*]u8, @ptrFromInt(memory.physToVirt(stack_phys)));
+    @memset(stack_virt[0 .. USER_STACK_FRAMES * bm.PAGE_SIZE], 0);
+
+    var i: usize = 0;
+    while (i < USER_STACK_FRAMES) : (i += 1) {
+        const offset = i * bm.PAGE_SIZE;
+        memory.mapPage(
+            pml4_phys,
+            USER_STACK_BASE + offset,
+            stack_phys + offset,
+            flags,
+        ) catch |err| {
+            bm.freeContiguous(stack_phys, USER_STACK_FRAMES);
+            return err;
+        };
+    }
+
+    return stack_phys;
+}
+
 /// Frees the page-table frames of a process address space (PML4, private
 /// PDPT, page directories, page tables). Shared kernel tables are left alone.
 /// Leaf frames (program code, user stack) are NOT freed here: the task owns them.
