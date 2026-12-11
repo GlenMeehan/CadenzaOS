@@ -48,6 +48,29 @@ pub fn createAddressSpace() !usize {
     return pml4_phys;
 }
 
+pub const USER_BASE: usize = 0x40000000;
+
+/// Maps `code_frames` contiguous physical frames starting at `code_phys`
+/// into the user address space starting at `USER_BASE`.
+pub fn mapUserImage(pml4_phys: usize, code_phys: usize, code_frames: usize) !void {
+    if (code_frames == 0) return;
+
+    const flags: u64 = PAGE_PRESENT | PAGE_USER;
+    var mapped_count: usize = 0;
+
+    var i: usize = 0;
+    while (i < code_frames) : (i += 1) {
+        const offset = i * bm.PAGE_SIZE;
+        try memory.mapPage(
+            pml4_phys,
+            USER_BASE + offset,
+            code_phys + offset,
+            flags,
+        );
+        mapped_count += 1;
+    }
+}
+
 /// Frees the page-table frames of a process address space (PML4, private
 /// PDPT, page directories, page tables). Shared kernel tables are left alone.
 /// Leaf frames (program code, user stack) are NOT freed here: the task owns them.
