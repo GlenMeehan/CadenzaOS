@@ -114,6 +114,11 @@ var kmain_stack: [16384]u8 align(16) linksection(".bss") = undefined;
 /// lifetime of the shell task.
 var shell_stack_buf: [65536]u8 align(16) = @splat(0);
 
+///Dedicated ring0 stack.
+///
+///This is what RSP0 points to in TSS setup for ring3 implementation
+var ring0_stack: [16 * 1024]u8 align(16) = undefined;
+
 extern const _kernel_end: u8;
 extern fn isr80_stub() callconv(.c) void;
 
@@ -357,6 +362,9 @@ pub export fn kmain() noreturn {
 
     // Initialise the Task State Segment.
     tss.init();
+
+    // Set up RSP0 to point to ring0 stack
+    tss.setKernelStack(@intFromPtr(&ring0_stack) + ring0_stack.len);
 
     splash.updateProgress(20, "Disk / File System Restore or Init...");
     splash.delay_crude(10_000_000);

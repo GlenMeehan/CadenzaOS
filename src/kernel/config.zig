@@ -33,7 +33,7 @@ const ver = @import("version.zig");
 /// regions, and future disk metadata ahead of the filesystem.
 pub const PARTITION_START_LBA: u64 = 4096;
 
-/// Raw staging area for the embedded prog1 image (read by installEmbeddedApps,
+/// Raw staging area for the embedded userland image (read by installEmbeddedApps,
 /// written by build.sh). Must sit after the kernel image and before the partition.
 pub const APP_LBA_START: u64 = 3700;
 pub const APP_MAX_SECTORS: u64 = 256;

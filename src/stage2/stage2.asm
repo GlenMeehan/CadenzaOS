@@ -413,6 +413,12 @@ gdt_start:
     db 0x00                           ; Granularity & Limit [19:16]
     db 0x00                           ; Base [31:24]
     dq 0x0000000000000000             ; Base [63:32] + Reserved
+
+    ;Add user segments to GDT for ring-3 setup
+    ; User 64-bit Data Segment (DPL 3)  - Selector 0x38 (0x3B with RPL 3)
+    dq 0x0000F20000000000
+    ; User 64-bit Code Segment (DPL 3)  - Selector 0x40 (0x43 with RPL 3)
+    dq 0x0020FA0000000000
 gdt_end:
 
 gdt_descriptor:

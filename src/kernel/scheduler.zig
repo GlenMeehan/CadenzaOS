@@ -130,6 +130,13 @@ pub const Task = struct {
 
     /// Physical location of the loaded executable image.
     code_phys: usize = 0,
+
+    /// Physical address of this task's PML4 (0 = uses the kernel's tables).
+    pml4_phys: usize = 0,
+
+    /// Physical start and frame count of the user stack (0 = none).
+    user_stack_phys: usize = 0,
+    user_stack_frames: usize = 0,
 };
 
 /// Resolve a task-supplied address range into a kernel-virtual slice.
