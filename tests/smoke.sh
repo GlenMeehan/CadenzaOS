@@ -146,11 +146,14 @@ sleep 1
 check_count "hello is installed once" "\[FILE\] hello" 1 "$mark"
 check_count "kbecho is installed once" "\[FILE\] kbecho" 1 "$mark"
 check_count "prog1 is installed once" "\[FILE\] prog1" 1 "$mark"
+check_count "fractals is installed once" "\[FILE\] fractals" 1 "$mark"
 
 type_line "spawn prog1 hello"
 check "spawn passes arguments" "arg: hello" "$CMD_TIMEOUT"
 type_line "spawn hello"
 check "second program installed and runs" "Hello from hello!" "$CMD_TIMEOUT"
+type_line "spawn fractals"
+check "fractals runs and completes" "Mandelbrot calculation complete" "$CMD_TIMEOUT"
 
 type_line "touch smokef"
 sleep 2
