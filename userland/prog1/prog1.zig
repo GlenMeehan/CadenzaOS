@@ -16,9 +16,9 @@ fn getScratchByte(offset: u64) u64 {
     var value: u64 = 0;
     asm volatile (
         \\ int $0x80
-        : [ret] "={rax}" (value)
+        : [ret] "={rax}" (value),
         : [rax] "{rax}" (@as(u64, 2)),
-                  [rdi] "{rdi}" (offset)
+          [rdi] "{rdi}" (offset),
     );
     return value;
 }
@@ -28,8 +28,8 @@ fn setScratchByte(offset: u64, value: u64) void {
         \\ int $0x80
         :
         : [rax] "{rax}" (@as(u64, 3)),
-                  [rdi] "{rdi}" (offset),
-                  [rsi] "{rsi}" (value)
+          [rdi] "{rdi}" (offset),
+          [rsi] "{rsi}" (value),
     );
 }
 
@@ -38,9 +38,9 @@ fn printString(msg: []const u8, colour: u64) void {
         \\ int $0x80
         :
         : [rax] "{rax}" (@as(u64, 1)),
-                  [rdi] "{rdi}" (@as(u64, @intFromPtr(msg.ptr))),
-                  [rsi] "{rsi}" (@as(u64, msg.len)),
-                  [rdx] "{rdx}" (colour)
+          [rdi] "{rdi}" (@as(u64, @intFromPtr(msg.ptr))),
+          [rsi] "{rsi}" (@as(u64, msg.len)),
+          [rdx] "{rdx}" (colour),
     );
 }
 
@@ -49,8 +49,8 @@ fn printChar(char: u64, colour: u64) void {
         \\ int $0x80
         :
         : [rax] "{rax}" (@as(u64, 4)),
-                  [rdi] "{rdi}" (char),
-                  [rsi] "{rsi}" (colour)
+          [rdi] "{rdi}" (char),
+          [rsi] "{rsi}" (colour),
     );
 }
 
@@ -58,7 +58,7 @@ fn exitTask() noreturn {
     asm volatile (
         \\ int $0x80
         :
-        : [rax] "{rax}" (@as(u64, 0))
+        : [rax] "{rax}" (@as(u64, 0)),
     );
     while (true) asm volatile ("hlt");
 }
@@ -67,10 +67,10 @@ fn incrementScratchByte(offset: u64, amount: u64) u64 {
     var new_val: u64 = 0;
     asm volatile (
         \\ int $0x80
-        : [ret] "={rax}" (new_val)
+        : [ret] "={rax}" (new_val),
         : [rax] "{rax}" (@as(u64, 5)),
-                  [rdi] "{rdi}" (offset),
-                  [rsi] "{rsi}" (amount)
+          [rdi] "{rdi}" (offset),
+          [rsi] "{rsi}" (amount),
     );
     return new_val;
 }
@@ -88,8 +88,8 @@ comptime {
         \\.long 0x505A4443
         \\.short 1
         \\.short 0
-        \\.long _start
-        \\.long _image_end
+        \\.long _entry_offset
+        \\.long _image_size
         \\.previous
     );
 }

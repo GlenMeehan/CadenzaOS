@@ -14,8 +14,8 @@ comptime {
         \\.long 0x505A4443
         \\.short 1
         \\.short 0
-        \\.long _start
-        \\.long _image_end
+        \\.long _entry_offset
+        \\.long _image_size
         \\.previous
     );
 }
