@@ -16,6 +16,8 @@ SECTIONS
 
     /* End of the file-backed image (what objcopy -O binary emits) */
     _image_end = .;
+    _entry_offset = _start - _header_start;
+    _image_size = _image_end - _header_start;
 
     .bss    : { *(.bss*) }
     _bss_end = .;
