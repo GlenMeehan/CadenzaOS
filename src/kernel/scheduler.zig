@@ -17,6 +17,7 @@ const vga = @import("vga.zig");
 const conv = @import("convert.zig");
 const serial = @import("drivers/serial.zig");
 const keyboard = @import("inputs/keyboard.zig");
+const address_space = @import("address_space.zig");
 
 /// Physical scratch page used by the binary loader and task-launch
 /// infrastructure.
@@ -148,8 +149,9 @@ pub const Task = struct {
 /// Accepted forms, checked in this order:
 ///   1. Physical address inside the loaded code image
 ///   2. Higher-half virtual address inside the loaded code image
-///   3. Bare offset into the loaded code image (programs are linked at 0)
-///   4. Higher-half virtual address inside the task stack, below the
+///   3. Address inside the program's user mapping (USER_BASE + offset)
+///   4. Bare offset into the loaded code image (programs are linked at 0)
+///   5. Higher-half virtual address inside the task stack, below the
 ///      reserved interrupt-context save area
 ///
 /// Tasks with no loaded code image are kernel-created tasks. They keep
@@ -174,6 +176,12 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
 
         if (addr >= virt_base and end <= virt_base + code.len) {
             const off = addr - virt_base;
+            return code.ptr[off .. off + len];
+        }
+
+        const user_end = std.math.add(usize, address_space.USER_BASE, code.len) catch return null;
+        if (addr >= address_space.USER_BASE and end <= user_end) {
+            const off = addr - address_space.USER_BASE;
             return code.ptr[off .. off + len];
         }
 
