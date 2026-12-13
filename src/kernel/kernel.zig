@@ -542,7 +542,7 @@ pub export fn kmain() noreturn {
     idt.setGateIst(44, @intFromPtr(&irq12_stub), 1);
 
     // System-call entry point.
-    idt.setGate(0x80, @intFromPtr(&isr80_stub));
+    idt.setUserGate(0x80, @intFromPtr(&isr80_stub));
 
     // Remap the legacy PIC away from CPU exception vectors.
     pic.remap(32, 40);

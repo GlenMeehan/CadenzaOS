@@ -221,6 +221,15 @@ pub fn setGate(vector: u8, handler_addr: u64) void {
     setGateIst(vector, handler_addr, 0);
 }
 
+/// Install an interrupt gate that ring 3 code may invoke with int.
+/// Handler still runs in ring 0. Use only for the syscall vector.
+pub fn setUserGate(vector: u8, handler_addr: u64) void {
+    const cs_selector: u16 = 0x18;
+    const flags: u8 = 0xEE;
+
+    setIDTEntry(vector, handler_addr, cs_selector, flags, 0);
+}
+
 /// Install an interrupt gate with an explicitly specified Interrupt
 /// Stack Table entry.
 pub fn setGateIst(vector: u8, handler_addr: u64, ist: u8) void {
