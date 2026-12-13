@@ -124,7 +124,7 @@ fn setIDTEntry(index: u8, handler: u64, selector: u16, flags: u8, ist: u8) void 
 /// Installs handlers for the most common processor exceptions and
 /// then activates the completed table using the lidt instruction.
 pub fn init() void {
-    const cs_selector: u16 = 0x08; // Kernel code segment selector
+    const cs_selector: u16 = 0x18; // 64-bit kernel code segment (0x08 is the 32-bit one)
     const flags: u8 = 0x8E; // Present, Ring 0, interrupt gate
 
     // Register exception handlers for selected CPU fault vectors.
