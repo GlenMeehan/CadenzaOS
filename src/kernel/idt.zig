@@ -17,6 +17,7 @@
 //
 const vga = @import("vga.zig");
 const conv = @import("convert.zig");
+const serial = @import("drivers/serial.zig");
 
 extern fn load_idt(ptr: *const IDTR) void;
 
@@ -156,7 +157,7 @@ pub fn init() void {
 ///
 /// Called after the assembly exception stubs have converted CPU-
 /// specific exception state into a common (vector, error_code) form.
-fn exceptionHandler(num: u64, error_code: u64) noreturn {
+fn exceptionHandler(num: u64, error_code: u64, cs: u64, rip: u64) noreturn {
     vga.clearScreen(15, 4);
 
     var buf: [16]u8 = undefined;
@@ -170,6 +171,17 @@ fn exceptionHandler(num: u64, error_code: u64) noreturn {
 
     vga.writeStringAt(15, 0, "Error code: ", 0x0F, 0x04);
     vga.writeStringAt(15, 12, conv.toHex(u64, error_code, &buf), 0x0F, 0x04);
+
+    var bufcs: [16]u8 = undefined;
+    serial.writeString("EXC vec=");
+    serial.writeString(conv.toHex(u64, num, bufcs[0..]));
+    serial.writeString(" err=");
+    serial.writeString(conv.toHex(u64, error_code, bufcs[0..]));
+    serial.writeString(" cs=");
+    serial.writeString(conv.toHex(u64, cs, bufcs[0..]));
+    serial.writeString(" rip=");
+    serial.writeString(conv.toHex(u64, rip, bufcs[0..]));
+    serial.writeString("\n");
 
     while (true) {
         asm volatile ("cli; hlt");
@@ -202,14 +214,27 @@ extern fn exception14_asm() void;
 
 /// Entry point invoked by assembly exception handlers.
 ///
-/// The stack pointer references a small structure constructed by the
-/// assembly stubs containing the exception vector followed by the
-/// associated error code.
+/// `stack_ptr` is the stack pointer that exception_common passes in. It
+/// points at the saved r11, the lowest of the nine registers pushed by
+/// the stub. Above those registers (offsets from stack_ptr):
+///
+///     +72   exception vector
+///     +80   error code (the CPU's, or a dummy 0)
+///     +88   RIP  \
+///     +96   CS    |  frame pushed by the CPU
+///     +104  RFLAGS|
+///     +112  RSP   |
+///     +120  SS   /
+///
+/// If the stub's pushes or alignment padding change, these offsets change
+/// with them.
 pub export fn exceptionHandlerWrapper(stack_ptr: u64) noreturn {
-    const num_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 0));
-    const err_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 8));
+    const num_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 72));
+    const err_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 80));
+    const cs_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 96));
+    const rip_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 88));
 
-    exceptionHandler(num_ptr.*, err_ptr.*);
+    exceptionHandler(num_ptr.*, err_ptr.*, cs_ptr.*, rip_ptr.*);
 }
 
 // -----------------------------------------------------------------------------
