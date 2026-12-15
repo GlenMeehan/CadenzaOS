@@ -49,6 +49,8 @@ pub fn createAddressSpace() !usize {
 }
 
 pub const USER_BASE: usize = 0x40000000;
+pub const USER_CS: u64 = 0x43;
+pub const USER_SS: u64 = 0x3B;
 
 /// Maps `code_frames` contiguous physical frames starting at `code_phys`
 /// into the user address space starting at `USER_BASE`.

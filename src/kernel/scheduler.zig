@@ -435,6 +435,97 @@ pub const Scheduler = struct {
         return slot.?;
     }
 
+    /// Create a task that will run in ring 3 in its own address space.
+    ///
+    /// The caller creates the address space (createAddressSpace), maps the
+    /// program (mapUserImage) and the user stack (mapUserStack) first, and
+    /// passes the results in.
+    ///
+    /// Ownership: the caller owns pml4_phys and the user stack frames. If this
+    /// function returns an error, the caller must free them
+    /// (destroyAddressSpace and bm.freeContiguous). On success they belong to
+    /// the task and are freed when it dies.
+    ///
+    /// code_mem must be the virtual (higher-half) slice of the program frames,
+    /// not a physical address.
+    ///
+    /// stack_mem is the kernel-side save area for this task. It is not mapped
+    /// into the user address space and must never get PAGE_USER.
+    ///
+    /// argv is not supported yet: rdi and rsi are 0 when the program starts.
+    pub fn registerUserTask(
+        self: *Scheduler,
+        code_mem: []u8,
+        code_phys: usize,
+        entry_offset: usize,
+        pml4_phys: usize,
+        user_stack_phys: usize,
+        user_stack_frames: usize,
+    ) !usize {
+        // 1. Locate the first unused task slot.
+        var slot: ?usize = null;
+
+        for (0..self.tasks.len) |i| {
+            if (self.tasks[i] == null) {
+                slot = i;
+                break;
+            }
+        }
+
+        if (slot == null) return error.NoTaskSlotsAvailable;
+
+        const id = self.nextId();
+
+        // 2. Allocate and zero a kernel-side stack_mem.
+        const phys_addr =
+            bm.allocContiguous(TASK_STACK_PAGES) orelse return error.OutOfMemory;
+        errdefer bm.freeContiguous(phys_addr, TASK_STACK_PAGES);
+
+        const virt_addr = memory.physToVirt(phys_addr);
+
+        const stack_buf =
+            @as([*]u8, @ptrFromInt(virt_addr))[0 .. bm.PAGE_SIZE * TASK_STACK_PAGES];
+
+        @memset(stack_buf, 0);
+
+        // 3. Build the initial InterruptContext frame at the save area.
+        const stack_top = @intFromPtr(stack_buf.ptr) + stack_buf.len;
+        const save_area =
+            (stack_top - @sizeOf(InterruptContext)) & ~@as(usize, 15);
+        const initial_sp = save_area;
+
+        const context_ptr = @as(*InterruptContext, @ptrFromInt(initial_sp));
+
+        const info = @typeInfo(InterruptContext).@"struct";
+        inline for (info.field_names) |name| {
+            @field(context_ptr, name) = 0;
+        }
+
+        // User code is mapped at address_space.USER_BASE + entry_offset,
+        // and user stack grows down from address_space.USER_STACK_TOP.
+        context_ptr.rip = address_space.USER_BASE + entry_offset;
+        context_ptr.cs = address_space.USER_CS; // user code, DPL 3
+        context_ptr.rflags = 0x202; // Interrupts enabled (IF=1)
+        context_ptr.rsp = address_space.USER_STACK_TOP;
+        context_ptr.ss = address_space.USER_SS; // user data, DPL 3
+
+        // 4. Register the Task with the new user address space and stack fields.
+        self.tasks[slot.?] = Task{
+            .id = id,
+            .stack_ptr = initial_sp,
+            .state = .Ready,
+            .wake_tick = 0,
+            .stack_mem = stack_buf,
+            .code_mem = code_mem,
+            .code_phys = code_phys,
+            .pml4_phys = pml4_phys,
+            .user_stack_phys = user_stack_phys,
+            .user_stack_frames = user_stack_frames,
+        };
+
+        return slot.?;
+    }
+
     /// Generate the next scheduler task identifier.
     ///
     /// IDs are assigned monotonically and are never reused. Gaps may
