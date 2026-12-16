@@ -514,6 +514,7 @@ pub export fn kmain() noreturn {
     // vga.writeStringAt(3, 0, conv.toHex(u32, y, buf2[0..]), 15, 0);
 
     const info = bi.get();
+    memory.kernel_pml4_phys = info.page_table_base;
 
     // var buf_start: [16]u8 = undefined;
     // vga.writeStringAt(11, 0, "Kernel start: ", 15, 0);
