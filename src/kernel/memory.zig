@@ -19,6 +19,8 @@ const bm = @import("bitmap.zig");
 
 /// Base virtual address of the kernel higher-half direct map.
 pub const KERNEL_OFFSET: usize = 0xFFFFFF8000000000;
+/// Physical address of the kernel's PML4. Set once in kmain; 0 means not yet set.
+pub var kernel_pml4_phys: usize = 0;
 
 // -----------------------------------------------------------------------------
 //  ADDRESS TRANSLATION
@@ -251,3 +253,23 @@ pub const FLAGS_MMIO =
     PAGE_WRITABLE |
     PAGE_CACHE_DISABLE |
     PAGE_WRITE_THROUGH;
+
+/// Read the current page-table root (CR3).
+pub inline fn readCr3() usize {
+    var cr3: usize = undefined;
+    asm volatile ("mov %%cr3, %[ret]"
+        : [ret] "=r" (cr3),
+    );
+    return cr3;
+}
+
+/// Switches the active page table root to `value` (physical PML4 address),
+/// changing the whole address space and flushing the TLB (except global pages).
+/// Callers must ensure the code and stack currently executing are mapped in the
+/// new page tables.
+pub inline fn writeCr3(value: usize) void {
+    asm volatile ("mov %[v], %%cr3"
+        :
+        : [v] "r" (value),
+        : .{ .memory = true });
+}

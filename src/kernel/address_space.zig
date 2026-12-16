@@ -2,7 +2,6 @@
 
 const bm = @import("bitmap.zig");
 const memory = @import("memory.zig");
-const bi = @import("boot_info.zig");
 
 // Constants for x86_64 page table flags and physical address masking
 const PAGE_PRESENT = memory.PAGE_PRESENT;
@@ -20,8 +19,9 @@ pub fn createAddressSpace() !usize {
     const pml4_virt = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(pml4_phys)));
     @memset(pml4_virt[0..512], 0);
 
-    // Kernel PML4 physical address from boot info, independent of which cr3 is loaded.
-    const kernel_pml4_phys = bi.get().page_table_base & PAGE_MASK;
+    // Kernel PML4 physical address from boot info,
+    // independent of which cr3 is saved at boot in memory.kernel_pml4_phys.
+    const kernel_pml4_phys = memory.kernel_pml4_phys & PAGE_MASK;
     if (kernel_pml4_phys == 0) return error.NoKernelPml4;
     const kernel_pml4 = @as([*]volatile u64, @ptrFromInt(memory.physToVirt(kernel_pml4_phys)));
 

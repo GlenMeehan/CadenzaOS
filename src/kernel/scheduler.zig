@@ -729,7 +729,8 @@ pub const Scheduler = struct {
         // ---------------------------------------------------------------------
         //  ACTIVATE NEXT TASK
         // ---------------------------------------------------------------------
-
+        const next_ptr = &manager.tasks[next_idx].?;
+        switchAddressSpace(next_ptr);
         manager.current_task_idx = next_idx;
         manager.tasks[next_idx].?.state = .Running;
 
@@ -792,7 +793,8 @@ pub const Scheduler = struct {
                 }
 
                 const next_idx = manager.pickNextTask();
-
+                const next_ptr = &manager.tasks[next_idx].?;
+                switchAddressSpace(next_ptr);
                 manager.current_task_idx = next_idx;
                 manager.tasks[next_idx].?.state = .Running;
 
@@ -1040,3 +1042,23 @@ pub const Scheduler = struct {
 /// Initialised during boot and referenced by interrupt handlers,
 /// task-management code, and system-call dispatch.
 pub var manager: Scheduler = undefined;
+
+/// Switch the active address space to match `task` if needed.
+///
+/// Uses `task.pml4_phys` when non-zero, otherwise falls back to the kernel's
+/// boot page table base (`memory.kernel_pml4_phys.`). Masks out lower bits
+/// with `memory.PAGE_MASK` before comparing against the current `CR3` so
+/// redundant TLB flushes are avoided.
+pub fn switchAddressSpace(task: *const Task) void {
+    const target = if (task.pml4_phys != 0)
+        task.pml4_phys
+    else
+        memory.kernel_pml4_phys;
+    serial.writeString("SWITCH-AS: no kernel PML4\n");
+    if (target == 0) return;
+
+    const current = memory.readCr3();
+    if ((target & memory.PAGE_MASK) != (current & memory.PAGE_MASK)) {
+        memory.writeCr3(target);
+    }
+}
