@@ -656,6 +656,14 @@ pub const Scheduler = struct {
                         bm.freeContiguous(phys, frame_count);
                     }
 
+                    if (t.user_stack_frames != 0) {
+                        bm.freeContiguous(t.user_stack_phys, t.user_stack_frames);
+                    }
+
+                    if (t.pml4_phys != 0) {
+                        switchCr3IfNeeded(memory.kernel_pml4_phys);
+                        address_space.destroyAddressSpace(t.pml4_phys);
+                    }
                     manager.tasks[i] = null;
                 }
             }
@@ -1046,7 +1054,7 @@ pub var manager: Scheduler = undefined;
 /// Switch the active address space to match `task` if needed.
 ///
 /// Uses `task.pml4_phys` when non-zero, otherwise falls back to the kernel's
-/// boot page table base (`memory.kernel_pml4_phys.`). Masks out lower bits
+/// boot page table base (`memory.kernel_pml4_phys`). Masks out lower bits
 /// with `memory.PAGE_MASK` before comparing against the current `CR3` so
 /// redundant TLB flushes are avoided.
 pub fn switchAddressSpace(task: *const Task) void {
@@ -1054,11 +1062,23 @@ pub fn switchAddressSpace(task: *const Task) void {
         task.pml4_phys
     else
         memory.kernel_pml4_phys;
-    serial.writeString("SWITCH-AS: no kernel PML4\n");
-    if (target == 0) return;
+
+    switchCr3IfNeeded(target);
+}
+
+// -----------------------------------------------------------------------------
+//  HELPER COMPARES readCr3 & PAGE_MASK
+// -----------------------------------------------------------------------------
+
+/// load cr3 if it differs from the current value; ignores 0
+fn switchCr3IfNeeded(target_pml4: usize) void {
+    if (target_pml4 == 0) {
+        serial.writeString("cr3: no target PML4\n");
+        return;
+    }
 
     const current = memory.readCr3();
-    if ((target & memory.PAGE_MASK) != (current & memory.PAGE_MASK)) {
-        memory.writeCr3(target);
+    if ((target_pml4 & memory.PAGE_MASK) != (current & memory.PAGE_MASK)) {
+        memory.writeCr3(target_pml4);
     }
 }
