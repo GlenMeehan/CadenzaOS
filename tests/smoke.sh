@@ -155,6 +155,8 @@ check "second program installed and runs" "Hello from hello!" "$CMD_TIMEOUT"
 type_line "spawn fractals"
 check "fractals runs and completes" "Mandelbrot calculation complete" "$CMD_TIMEOUT"
 
+check "fractals runs in ring 3" "Ring: 3" "$CMD_TIMEOUT"
+
 type_line "touch smokef"
 sleep 2
 
