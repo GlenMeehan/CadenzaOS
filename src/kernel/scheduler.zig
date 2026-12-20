@@ -1066,6 +1066,24 @@ pub fn switchAddressSpace(task: *const Task) void {
     switchCr3IfNeeded(target);
 }
 
+/// Mark the current task .Dead and switch to the next runnable task.
+/// Returns the next task's saved stack pointer.
+pub fn killCurrentUserTask() usize {
+    if (manager.tasks[manager.current_task_idx]) |*curr_task| {
+        curr_task.state = .Dead;
+    }
+
+    const next_idx = manager.pickNextTask();
+    const next_task = &(manager.tasks[next_idx].?);
+
+    switchAddressSpace(next_task);
+
+    manager.current_task_idx = next_idx;
+    next_task.state = .Running;
+
+    return next_task.stack_ptr;
+}
+
 // -----------------------------------------------------------------------------
 //  HELPER COMPARES readCr3 & PAGE_MASK
 // -----------------------------------------------------------------------------
