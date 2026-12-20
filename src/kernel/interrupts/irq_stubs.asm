@@ -324,25 +324,21 @@ exception_common:
 
     call exceptionHandlerWrapper
 
-    ; Remove temporary alignment padding.
-    add rsp, 8
-
-    ; Restore preserved registers.
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
+    ; user fault: abandon this frame and resume the task returned in rax.
+    mov rsp, rax
     pop rax
-
-    ; Discard:
-    ;     exception_number
-    ;     error_code
-    ;
-    ; leaving the original CPU interrupt frame for iretq.
-    add rsp, 16
-
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
     iretq

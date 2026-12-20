@@ -254,6 +254,15 @@ pub const FLAGS_MMIO =
     PAGE_CACHE_DISABLE |
     PAGE_WRITE_THROUGH;
 
+/// Read CR2: the linear address that caused the last page fault.
+pub inline fn readCr2() usize {
+    var cr2: usize = undefined;
+    asm volatile ("mov %%cr2, %[ret]"
+        : [ret] "=r" (cr2),
+    );
+    return cr2;
+}
+
 /// Read the current page-table root (CR3).
 pub inline fn readCr3() usize {
     var cr3: usize = undefined;

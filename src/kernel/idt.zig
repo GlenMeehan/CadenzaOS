@@ -18,6 +18,8 @@
 const vga = @import("vga.zig");
 const conv = @import("convert.zig");
 const serial = @import("drivers/serial.zig");
+const scheduler = @import("scheduler.zig");
+const memory = @import("memory.zig");
 
 extern fn load_idt(ptr: *const IDTR) void;
 
@@ -228,13 +230,36 @@ extern fn exception14_asm() void;
 ///
 /// If the stub's pushes or alignment padding change, these offsets change
 /// with them.
-pub export fn exceptionHandlerWrapper(stack_ptr: u64) noreturn {
+pub export fn exceptionHandlerWrapper(stack_ptr: u64) u64 {
+    const cr2 = memory.readCr2();
     const num_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 72));
     const err_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 80));
     const cs_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 96));
     const rip_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 88));
 
-    exceptionHandler(num_ptr.*, err_ptr.*, cs_ptr.*, rip_ptr.*);
+    const vec = num_ptr.*;
+    const err = err_ptr.*;
+    const rip = rip_ptr.*;
+    const cs = cs_ptr.*;
+    if ((cs & 3) == 3) {
+        var bufcs: [16]u8 = undefined;
+        serial.writeString("USER FAULT vec=");
+        serial.writeString(conv.toHex(u64, vec, bufcs[0..]));
+        serial.writeString(" err=");
+        serial.writeString(conv.toHex(u64, err, bufcs[0..]));
+        serial.writeString(" cs=");
+        serial.writeString(conv.toHex(u64, cs, bufcs[0..]));
+        serial.writeString(" rip=");
+        serial.writeString(conv.toHex(u64, rip, bufcs[0..]));
+        if (vec == 0xE) {
+            serial.writeString(" cr2=");
+            serial.writeString(conv.toHex(u64, cr2, bufcs[0..]));
+        }
+        serial.writeString("\n");
+        return scheduler.killCurrentUserTask();
+    }
+
+    exceptionHandler(num_ptr.*, err_ptr.*, cs, rip_ptr.*); // kernel fault: still halts
 }
 
 // -----------------------------------------------------------------------------
