@@ -1938,7 +1938,7 @@ fn cmd_spawn(args: [][]const u8) void {
             return;
         };
 
-        if (std.mem.eql(u8, task_name, "fractals") or std.mem.eql(u8, task_name, "crash")) {
+        if ((hdr.flags & binfmt.FLAG_USER_MODE) != 0) {
             // 1. createAddressSpace
             const pml4_phys = address_space.createAddressSpace() catch |err| {
                 serial.writeString("SPAWN: createAddressSpace failed: ");

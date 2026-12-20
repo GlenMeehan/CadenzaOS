@@ -30,6 +30,14 @@ pub const VERSION: u16 = 1;
 /// region and is enforced separately by binary_loader.zig.
 pub const MAX_IMAGE_SIZE: u32 = 1024 * 1024;
 
+// Flag constants for Ring 3 header
+// --------------------------------------
+/// Run the program in ring 3 at the address it was linked for (USER_BASE).
+pub const FLAG_USER_MODE: u16 = 1;
+
+/// All flag bits this kernel understands. Anything else is rejected.
+pub const KNOWN_FLAGS: u16 = FLAG_USER_MODE;
+
 /// On-disk executable image header.
 ///
 /// This structure occupies the first 16 bytes of every program image.
@@ -62,6 +70,7 @@ pub const Error = error{
     BadVersion,
     BadImageSize,
     BadEntry,
+    BadFlags,
 };
 
 /// Validate the header fields only.
@@ -94,6 +103,9 @@ pub fn readHeader(bytes: []const u8) Error!BinHeader {
     if (h.image_size < @sizeOf(BinHeader) or
         h.image_size > MAX_IMAGE_SIZE)
         return error.BadImageSize;
+
+    if ((h.flags & ~KNOWN_FLAGS) != 0)
+        return error.BadFlags;
 
     return h;
 }

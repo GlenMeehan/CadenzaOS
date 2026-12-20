@@ -13,7 +13,7 @@ comptime {
         \\.section .header,"a",@progbits
         \\.long 0x505A4443
         \\.short 1
-        \\.short 0
+        \\.short 1
         \\.long _entry_offset
         \\.long _image_size
         \\.previous
