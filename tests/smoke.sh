@@ -154,13 +154,23 @@ type_line "spawn hello"
 check "second program installed and runs" "Hello from hello!" "$CMD_TIMEOUT"
 type_line "spawn fractals"
 check "fractals runs and completes" "Mandelbrot calculation complete" "$CMD_TIMEOUT"
-
 check "fractals runs in ring 3" "Ring: 3" "$CMD_TIMEOUT"
+
+# A ring 3 program that reads a kernel address must be killed on its own.
+# The kernel logs USER FAULT, the shell prompt returns, and later commands work.
+mark=$(stat -c %s "$LOG")
+type_line "spawn crash"
+check "ring 3 fault is caught" "USER FAULT" "$CMD_TIMEOUT"
+sleep 2
+check_count "prompt returns after the fault" "Cadenza />" 1 "$mark"
+
+mark=$(stat -c %s "$LOG")
+type_line "ls"
+sleep 3
+check_count "shell still lists files after the fault" "\[FILE\] fractals" 1 "$mark"
 
 type_line "touch smokef"
 sleep 2
-
-
 
 type_line "del smokef"
 check "del asks for confirmation" "SAFETY" "$CMD_TIMEOUT"
