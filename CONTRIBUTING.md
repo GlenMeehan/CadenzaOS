@@ -33,7 +33,7 @@ cd CadenzaOS
 ```
 
 This will assemble the bootloader, compile the kernel, link everything, create
-a 10MB disk image, and launch QEMU automatically.
+a 14MB disk image, and launch QEMU automatically.
 
 To run an existing disk image without rebuilding:
 ```bash

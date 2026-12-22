@@ -103,7 +103,7 @@ cd CadenzaOS
 ./build.sh
 ```
 
-`./build.sh` assembles the bootloader, compiles the kernel and the demo programs, links everything, creates a 10MB disk image, and launches QEMU. You should see the splash screen followed by a `Cadenza />` prompt.
+`./build.sh` assembles the bootloader, compiles the kernel and the demo programs, links everything, creates a 14MB disk image, and launches QEMU. You should see the splash screen followed by a `Cadenza />` prompt.
 
 ```bash
 # Run without rebuilding (preserves filesystem state)

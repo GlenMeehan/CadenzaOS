@@ -25,7 +25,7 @@ IMG="$BUILD/disk.img"
 
 # --- Disk layout (sectors) ---
 KERNEL_LBA=16        # kernel written here
-PARTITION_LBA=4096   # CodaFS partition starts here (PARTITION_START_LBA in config.zig)
+PARTITION_LBA=12288    # CodaFS partition starts here (PARTITION_START_LBA in config.zig)
 
 # APP_LBA_START and APP_MAX_SECTORS live in config.zig and are also used by
 # binary_loader.zig, so read them from there instead of keeping second copies.
@@ -168,13 +168,13 @@ nasm -f bin "$SRC/stage2/stage2.asm" -o "$BUILD/stage2.bin"
 
 # --- 6. Install Phase ---
 if [ "$PRESERVE_FS" = false ]; then
-    # Create a fresh 10MB disk image
-    echo "🆕 Creating new 10MB disk image..."
-    dd if=/dev/zero of="$IMG" bs=512 count=20480 status=none
+    # Create a fresh 14MB disk image
+    echo "🆕 Creating new 14MB disk image..."
+    dd if=/dev/zero of="$IMG" bs=512 count=28672 status=none
 fi
 
 echo "💾 Writing OS sectors..."
-# We use conv=notrunc so dd doesn't wipe the rest of the 10MB image.
+# We use conv=notrunc so dd doesn't wipe the rest of the 14MB image.
 # When preserving the filesystem, only the boot, stage2, kernel and app staging
 # sectors (below sector $PARTITION_LBA) are overwritten — the CodaFS partition
 # ($PARTITION_LBA onwards) is untouched.
