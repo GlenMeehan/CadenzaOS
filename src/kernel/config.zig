@@ -28,14 +28,11 @@ const ver = @import("version.zig");
 // ============================================================
 
 /// First sector of the filesystem partition.
-///
-/// 4096-sector alignment leaves room for bootloader data, staging
-/// regions, and future disk metadata ahead of the filesystem.
-pub const PARTITION_START_LBA: u64 = 4096;
+pub const PARTITION_START_LBA: u64 = 12288;
 
 /// Raw staging area for the embedded userland image (read by installEmbeddedApps,
 /// written by build.sh). Must sit after the kernel image and before the partition.
-pub const APP_LBA_START: u64 = 3700;
+pub const APP_LBA_START: u64 = 8192;
 pub const APP_MAX_SECTORS: u64 = 256;
 
 comptime {
@@ -62,8 +59,8 @@ pub const BLOCK_SIZE: u64 = 512;
 
 /// Total virtual disk capacity in sectors.
 ///
-/// 20,480 sectors × 512 bytes = 10 MiB.
-pub const DISK_SECTOR_COUNT: u64 = 20480;
+/// 26,872 sectors × 512 bytes = 14 MiB.
+pub const DISK_SECTOR_COUNT: u64 = 28672;
 
 // ============================================================
 // Buffer Sizes
@@ -231,3 +228,9 @@ pub const build = struct {
     pub const git_dirty: bool = ver.git_dirty;
     pub const timestamp: []const u8 = ver.build_ts;
 };
+
+comptime {
+    const partition_sectors: u64 = 16384; // 8 MiB, as laid out in docs/LAYOUT.md
+    if (PARTITION_START_LBA + partition_sectors > DISK_SECTOR_COUNT)
+        @compileError("disk image is too small for the CodaFS partition");
+}
