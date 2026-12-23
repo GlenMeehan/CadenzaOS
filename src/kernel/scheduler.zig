@@ -109,6 +109,16 @@ pub const InterruptContext = packed struct {
     ss: u64,
 };
 
+/// One open file in a task's descriptor table.
+pub const OpenFile = struct {
+    in_use: bool = false,
+    meta_lba: u64 = 0, // where the file's metadata lives
+    size: u64 = 0, // file size in bytes
+    offset: u64 = 0, // current read position
+};
+
+pub const MAX_FDS: usize = 4;
+
 /// Scheduler-owned task record.
 pub const Task = struct {
     /// Unique task identifier.
@@ -270,6 +280,7 @@ pub const Scheduler = struct {
             .code_mem = null,
             .code_phys = 0,
         };
+        clearFds(slot);
     }
 
     /// Create and register a new scheduler-managed task.
@@ -431,7 +442,7 @@ pub const Scheduler = struct {
             .code_mem = code_mem,
             .code_phys = code_phys,
         };
-
+        clearFds(slot.?);
         return slot.?;
     }
 
@@ -522,7 +533,7 @@ pub const Scheduler = struct {
             .user_stack_phys = user_stack_phys,
             .user_stack_frames = user_stack_frames,
         };
-
+        clearFds(slot.?);
         return slot.?;
     }
 
@@ -636,6 +647,7 @@ pub const Scheduler = struct {
         for (0..manager.tasks.len) |i| {
             if (manager.tasks[i]) |t| {
                 if (t.state == .Dead) {
+                    clearFds(i);
                     if (t.stack_mem) |mem_slice| {
                         const phys =
                             memory.virtToPhys(@intFromPtr(mem_slice.ptr));
@@ -665,6 +677,7 @@ pub const Scheduler = struct {
                         address_space.destroyAddressSpace(t.pml4_phys);
                     }
                     manager.tasks[i] = null;
+                    clearFds(i);
                 }
             }
         }
@@ -1051,6 +1064,9 @@ pub const Scheduler = struct {
 /// task-management code, and system-call dispatch.
 pub var manager: Scheduler = undefined;
 
+/// Open files, indexed by task slot (the index into manager.tasks).
+var open_files: [config.scheduler.max_tasks][MAX_FDS]OpenFile = @splat(@splat(.{}));
+
 /// Switch the active address space to match `task` if needed.
 ///
 /// Uses `task.pml4_phys` when non-zero, otherwise falls back to the kernel's
@@ -1099,4 +1115,9 @@ fn switchCr3IfNeeded(target_pml4: usize) void {
     if ((target_pml4 & memory.PAGE_MASK) != (current & memory.PAGE_MASK)) {
         memory.writeCr3(target_pml4);
     }
+}
+
+/// Mark every descriptor of a task slot as closed.
+pub fn clearFds(slot: usize) void {
+    open_files[slot] = @splat(.{});
 }
