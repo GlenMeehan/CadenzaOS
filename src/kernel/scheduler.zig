@@ -18,6 +18,7 @@ const conv = @import("convert.zig");
 const serial = @import("drivers/serial.zig");
 const keyboard = @import("inputs/keyboard.zig");
 const address_space = @import("address_space.zig");
+const fs_access = @import("fs_access.zig");
 
 /// Physical scratch page used by the binary loader and task-launch
 /// infrastructure.
@@ -108,6 +109,16 @@ pub const InterruptContext = packed struct {
     rsp: u64,
     ss: u64,
 };
+
+/// One open file in a task's descriptor table.
+pub const OpenFile = struct {
+    in_use: bool = false,
+    meta_lba: u64 = 0, // where the file's metadata lives
+    size: u64 = 0, // file size in bytes
+    offset: u64 = 0, // current read position
+};
+
+pub const MAX_FDS: usize = 4;
 
 /// Scheduler-owned task record.
 pub const Task = struct {
@@ -270,6 +281,7 @@ pub const Scheduler = struct {
             .code_mem = null,
             .code_phys = 0,
         };
+        clearFds(slot);
     }
 
     /// Create and register a new scheduler-managed task.
@@ -431,7 +443,7 @@ pub const Scheduler = struct {
             .code_mem = code_mem,
             .code_phys = code_phys,
         };
-
+        clearFds(slot.?);
         return slot.?;
     }
 
@@ -522,7 +534,7 @@ pub const Scheduler = struct {
             .user_stack_phys = user_stack_phys,
             .user_stack_frames = user_stack_frames,
         };
-
+        clearFds(slot.?);
         return slot.?;
     }
 
@@ -636,6 +648,7 @@ pub const Scheduler = struct {
         for (0..manager.tasks.len) |i| {
             if (manager.tasks[i]) |t| {
                 if (t.state == .Dead) {
+                    clearFds(i);
                     if (t.stack_mem) |mem_slice| {
                         const phys =
                             memory.virtToPhys(@intFromPtr(mem_slice.ptr));
@@ -665,6 +678,7 @@ pub const Scheduler = struct {
                         address_space.destroyAddressSpace(t.pml4_phys);
                     }
                     manager.tasks[i] = null;
+                    clearFds(i);
                 }
             }
         }
@@ -1031,6 +1045,97 @@ pub const Scheduler = struct {
                 return Scheduler.preempt_handler(stack_ptr);
             },
 
+            // -----------------------------------------------------------------
+            // SYSCALL 8 - OPEN FILE
+            // -----------------------------------------------------------------
+            //
+            // Opens a file and returns a descriptor for the current task.
+            //
+            // Parameters:
+            //   rdi = pointer to the path string in user space
+            //   rsi = path length in bytes (1..64)
+            //
+            // Returns:
+            //   rax = file descriptor (index into open_files),
+            //         or 0xFFFFFFFFFFFFFFFF on error:
+            //           - rsi out of range
+            //           - rdi does not point to a valid user range
+            //           - path contains '/' or '..'
+            //           - file not found or is a directory
+            //           - no free descriptor (the table has MAX_FDS entries)
+            //
+            // Only files in the root directory are supported for now. Names containing
+            // '/' or '..' are rejected, so a program cannot name a subdirectory or
+            // walk upwards.
+            8 => {
+                const len: usize = ctx.rsi;
+                if (len == 0 or len > 64) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                var path_buf: [64]u8 = undefined;
+                {
+                    if (manager.tasks[manager.current_task_idx]) |*t| {
+                        if (resolveUserRange(t, ctx.rdi, len)) |user_slice| {
+                            @memcpy(path_buf[0..len], user_slice);
+                        } else {
+                            ctx.rax = std.math.maxInt(u64);
+                            return stack_ptr;
+                        }
+                    } else {
+                        ctx.rax = std.math.maxInt(u64);
+                        return stack_ptr;
+                    }
+                }
+
+                const path = path_buf[0..len];
+                if (std.mem.indexOfScalar(u8, path, '/') != null or std.mem.indexOf(u8, path, "..") != null) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                //Get the filesystem and an allocator
+                const fs = fs_access.fs orelse {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+                const alloc = fs_access.allocator();
+
+                //Find the file
+                const entry = fs.findFile(alloc, fs.superblock.root_dir_extent_start, path) catch {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+
+                //Read its metadata and reject directories
+                const meta = fs.readFileMeta(alloc, entry.meta_extent.start_block) catch {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+                if (meta.file_type != .File) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                //Fill the first free slot in open_files[manager.current_task_idx
+                const row = &open_files[manager.current_task_idx];
+                for (row, 0..) |*f, i| {
+                    if (!f.in_use) {
+                        f.* = .{
+                            .in_use = true,
+                            .meta_lba = entry.meta_extent.start_block,
+                            .size = meta.size_bytes,
+                            .offset = 0,
+                        };
+                        ctx.rax = i;
+                        return stack_ptr;
+                    }
+                }
+                ctx.rax = std.math.maxInt(u64); // table full
+                return stack_ptr;
+            },
+
             // Unknown syscall.
             //
             // Ignored safely to preserve system stability.
@@ -1050,6 +1155,9 @@ pub const Scheduler = struct {
 /// Initialised during boot and referenced by interrupt handlers,
 /// task-management code, and system-call dispatch.
 pub var manager: Scheduler = undefined;
+
+/// Open files, indexed by task slot (the index into manager.tasks).
+var open_files: [config.scheduler.max_tasks][MAX_FDS]OpenFile = @splat(@splat(.{}));
 
 /// Switch the active address space to match `task` if needed.
 ///
@@ -1099,4 +1207,9 @@ fn switchCr3IfNeeded(target_pml4: usize) void {
     if ((target_pml4 & memory.PAGE_MASK) != (current & memory.PAGE_MASK)) {
         memory.writeCr3(target_pml4);
     }
+}
+
+/// Mark every descriptor of a task slot as closed.
+pub fn clearFds(slot: usize) void {
+    open_files[slot] = @splat(.{});
 }
