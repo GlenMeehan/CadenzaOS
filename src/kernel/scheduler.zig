@@ -18,6 +18,7 @@ const conv = @import("convert.zig");
 const serial = @import("drivers/serial.zig");
 const keyboard = @import("inputs/keyboard.zig");
 const address_space = @import("address_space.zig");
+const fs_access = @import("fs_access.zig");
 
 /// Physical scratch page used by the binary loader and task-launch
 /// infrastructure.
@@ -1042,6 +1043,94 @@ pub const Scheduler = struct {
             //
             7 => {
                 return Scheduler.preempt_handler(stack_ptr);
+            },
+
+            // -----------------------------------------------------------------
+            // SYSCALL 8 - OPEN FILE
+            // -----------------------------------------------------------------
+            //
+            // Opens a file and returns a descriptor for the current task.
+            //
+            // Parameters:
+            //   rdi = pointer to the path string in user space
+            //   rsi = path length in bytes (1..64)
+            //
+            // Returns:
+            //   rax = file descriptor (index into open_files),
+            //         or 0xFFFFFFFFFFFFFFFF on error:
+            //           - rsi out of range
+            //           - rdi does not point to a valid user range
+            //           - path contains '/' or '..'
+            //           - file not found or is a directory
+            //
+            // The filesystem is flat: no subdirectories, no path traversal.
+            8 => {
+                const len: usize = ctx.rsi;
+                if (len == 0 or len > 64) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                var path_buf: [64]u8 = undefined;
+                {
+                    if (manager.tasks[manager.current_task_idx]) |*t| {
+                        if (resolveUserRange(t, ctx.rdi, len)) |user_slice| {
+                            @memcpy(path_buf[0..len], user_slice);
+                        } else {
+                            ctx.rax = std.math.maxInt(u64);
+                            return stack_ptr;
+                        }
+                    } else {
+                        ctx.rax = std.math.maxInt(u64);
+                        return stack_ptr;
+                    }
+                }
+
+                const path = path_buf[0..len];
+                if (std.mem.indexOfScalar(u8, path, '/') != null or std.mem.indexOf(u8, path, "..") != null) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                //Get the filesystem and an allocator
+                const fs = fs_access.fs orelse {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+                const alloc = fs_access.allocator();
+
+                //Find the file
+                const entry = fs.findFile(alloc, fs.superblock.root_dir_extent_start, path) catch {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+
+                //Read its metadata and reject directories
+                const meta = fs.readFileMeta(alloc, entry.meta_extent.start_block) catch {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+                if (meta.file_type != .File) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                //Fill the first free slot in open_files[manager.current_task_idx
+                const row = &open_files[manager.current_task_idx];
+                for (row, 0..) |*f, i| {
+                    if (!f.in_use) {
+                        f.* = .{
+                            .in_use = true,
+                            .meta_lba = entry.meta_extent.start_block,
+                            .size = meta.size_bytes,
+                            .offset = 0,
+                        };
+                        ctx.rax = i;
+                        return stack_ptr;
+                    }
+                }
+                ctx.rax = std.math.maxInt(u64); // table full
+                return stack_ptr;
             },
 
             // Unknown syscall.
