@@ -1062,8 +1062,11 @@ pub const Scheduler = struct {
             //           - rdi does not point to a valid user range
             //           - path contains '/' or '..'
             //           - file not found or is a directory
+            //           - no free descriptor (the table has MAX_FDS entries)
             //
-            // The filesystem is flat: no subdirectories, no path traversal.
+            // Only files in the root directory are supported for now. Names containing
+            // '/' or '..' are rejected, so a program cannot name a subdirectory or
+            // walk upwards.
             8 => {
                 const len: usize = ctx.rsi;
                 if (len == 0 or len > 64) {
