@@ -197,24 +197,40 @@ fn scroll() void {
     const copy_size = copy_height * fb_stride;
     const src_offset = font.GLYPH_HEIGHT * fb_stride;
 
-    // Temporarily obtain a non-volatile view so bulk memory
-    // operations can be performed efficiently.
+    // Obtain a non-volatile view of the framebuffer.
     const raw_fb = @as([*]u8, @ptrCast(@volatileCast(fb_ptr)));
 
-    // Define the destination and source framebuffer regions.
-    const dest_slice = raw_fb[0..copy_size];
-    const src_slice = raw_fb[src_offset .. src_offset + copy_size];
+    // Ensure the regions are aligned for 64-bit operations.
+    std.debug.assert(copy_size % 8 == 0);
+    std.debug.assert(src_offset % 8 == 0);
 
-    // Move the framebuffer contents upward. @memmove() is required
-    // because the source and destination ranges overlap.
-    @memmove(dest_slice, src_slice);
+    // Copy upwards using 64-bit words.
+    // Forward copying is safe because destination < source.
+    const dst64: [*]u64 = @ptrCast(@alignCast(raw_fb));
+    const src64: [*]const u64 = @ptrCast(@alignCast(raw_fb + src_offset));
+
+    const copy_words = copy_size / 8;
+
+    var i: usize = 0;
+    while (i < copy_words) : (i += 1) {
+        dst64[i] = src64[i];
+    }
 
     // Clear the newly exposed bottom text row.
     const clear_start = (rows - 1) * font.GLYPH_HEIGHT * fb_stride;
     const clear_size = font.GLYPH_HEIGHT * fb_stride;
-    const clear_slice = raw_fb[clear_start .. clear_start + clear_size];
 
-    @memset(clear_slice, 0);
+    std.debug.assert(clear_size % 8 == 0);
+
+    const clear64: [*]u64 =
+        @ptrCast(@alignCast(raw_fb + clear_start));
+
+    const clear_words = clear_size / 8;
+
+    var j: usize = 0;
+    while (j < clear_words) : (j += 1) {
+        clear64[j] = 0;
+    }
 }
 
 /// Write a single character at the current cursor position.
