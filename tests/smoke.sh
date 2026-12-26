@@ -84,9 +84,20 @@ check_count() {
     fi
 }
 
+# wait_prompt <byte-offset> <seconds>: waits for a new "Cadenza />" after the offset.
+wait_prompt() {
+    local i
+    for i in $(seq 1 "$2"); do
+        tail -c +"$(( $1 + 1 ))" "$LOG" | grep -aq -- "Cadenza />" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+
 press() {
     echo "sendkey $1" >&3
-    sleep 0.2
+    sleep 0.5
 }
 
 # type_line <text>: types letters, digits and spaces, then presses Enter
@@ -186,6 +197,9 @@ type_line "spawn kbecho"
 check "read-test program started" "kbecho ready" "$CMD_TIMEOUT"
 type_line "abc"
 check "read syscall delivers typed input" "got: abc" "$CMD_TIMEOUT"
+
+wait_prompt "$mark" "$CMD_TIMEOUT" || fail "shell prompt did not return after kbecho"
+sleep 1
 
 type_line "spawn prog1 again"
 check "system still runs programs after del" "arg: again" "$CMD_TIMEOUT"
