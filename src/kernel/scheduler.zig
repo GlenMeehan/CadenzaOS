@@ -1201,10 +1201,16 @@ pub const Scheduler = struct {
                 // Walk `meta` extents to map `entry.offset / block_size` to a block address.
                 // Adjust `block_size` and extent fields to match your filesystem types.
                 const block_size: usize = fs.superblock.block_size;
+                // Reject a bad value before it is used
+                if (block_size == 0 or block_size > read_scratch.len) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
                 var target_block_idx: u64 = entry.offset / block_size;
                 var phys_block: ?u64 = null;
 
-                for (meta.extents) |ext| { // or slice/iterator on your FileMeta
+                const extent_count = @min(meta.extent_count, meta.extents.len);
+                for (meta.extents[0..extent_count]) |ext| { // or slice/iterator on your FileMeta
                     if (target_block_idx < ext.block_count) {
                         phys_block = ext.start_block + target_block_idx;
                         break;

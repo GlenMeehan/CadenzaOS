@@ -97,7 +97,7 @@ wait_prompt() {
 
 press() {
     echo "sendkey $1" >&3
-    sleep 0.5
+    sleep 0.2
 }
 
 # type_line <text>: types letters, digits and spaces, then presses Enter
