@@ -38,6 +38,7 @@ const memory = @import("memory.zig");
 const serial = @import("drivers/serial.zig");
 const binfmt = @import("binfmt.zig");
 const address_space = @import("address_space.zig");
+const fs_access = @import("fs_access.zig");
 
 // --------------------------------
 // Task registry
@@ -233,6 +234,7 @@ fn getCmdId(name: []const u8) conf.CommandID {
 /// enables interrupts, and enters the main command-processing loop.
 pub fn run(fs: *CodaFs, allocator: std.mem.Allocator) void {
     g_fs = fs;
+    fs_access.fs = fs;
     g_allocator = allocator;
 
     // Connect the Conductor to the live filesystem policy.

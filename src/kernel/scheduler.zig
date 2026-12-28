@@ -35,6 +35,9 @@ pub const MAX_ARGS: usize = 8;
 /// Maximum combined argument storage size, including NUL terminators.
 pub const MAX_ARG_BYTES: usize = 512;
 
+/// Buffer for syscall 9 - READ
+var read_scratch: [4096]u8 = undefined;
+
 /// Scheduler-visible task states.
 pub const TaskState = enum {
     /// Ready to run and eligible for scheduling.
@@ -171,6 +174,7 @@ pub const Task = struct {
 /// TODO: tighten this once kernel tasks stop using syscalls.
 pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     if (len == 0) return null;
+    if (resolveUserStack(task, addr, len)) |b| return b;
 
     // Reject ranges that wrap around the address space.
     const end = std.math.add(usize, addr, len) catch return null;
@@ -218,6 +222,26 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     }
 
     return null;
+}
+
+/// The kernel's view of a range on the ring 3 user stack, or null.
+fn resolveUserStack(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (task.user_stack_frames == 0) return null;
+
+    const end = std.math.add(usize, addr, len) catch return null;
+    const base = address_space.USER_STACK_BASE;
+    if (addr < base or end > base + task.user_stack_frames * 4096) return null;
+
+    const virt = memory.physToVirt(task.user_stack_phys + (addr - base));
+    return @as([*]u8, @ptrFromInt(virt))[0..len];
+}
+
+/// Like resolveUserRange, but only returns memory the task may write to.
+/// For ring 3 tasks that is currently just the user stack.
+fn resolveUserWritable(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (len == 0) return null;
+    if (task.pml4_phys == 0) return resolveUserRange(task, addr, len);
+    return resolveUserStack(task, addr, len);
 }
 
 pub const Scheduler = struct {
@@ -1011,7 +1035,7 @@ pub const Scheduler = struct {
 
                 const buf: []u8 = blk: {
                     if (manager.tasks[manager.current_task_idx]) |*t| {
-                        if (resolveUserRange(t, ctx.rdi, len)) |b| {
+                        if (resolveUserWritable(t, ctx.rdi, len)) |b| {
                             break :blk b;
                         }
                     }
@@ -1135,7 +1159,142 @@ pub const Scheduler = struct {
                 ctx.rax = std.math.maxInt(u64); // table full
                 return stack_ptr;
             },
+            // -----------------------------------------------------------------
+            // SYSCALL 9 - READ FILE
+            // -----------------------------------------------------------------
+            //
+            // Reads bytes from an open file descriptor into a user buffer.
+            //
+            // Parameters:
+            //   rdi = file descriptor (index into open_files)
+            //   rsi = destination buffer address in user space
+            //   rdx = maximum number of bytes to read
+            //
+            // Returns:
+            //   rax = number of bytes read (0 on EOF or len == 0),
+            //         or 0xFFFFFFFFFFFFFFFF on error
+            //
+            9 => {
+                const fd: usize = @intCast(ctx.rdi);
+                if (fd >= MAX_FDS) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
 
+                const entry = &open_files[manager.current_task_idx][fd];
+                if (!entry.in_use) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                const len: usize = @intCast(ctx.rdx);
+                if (len == 0) {
+                    ctx.rax = 0;
+                    return stack_ptr;
+                }
+
+                const user_buf: []u8 = blk: {
+                    if (manager.tasks[manager.current_task_idx]) |*t| {
+                        if (resolveUserWritable(t, ctx.rsi, len)) |b| {
+                            break :blk b;
+                        }
+                    }
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+
+                if (entry.offset >= entry.size) {
+                    ctx.rax = 0;
+                    return stack_ptr;
+                }
+
+                const fs = fs_access.fs orelse {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+                const alloc = fs_access.allocator();
+
+                const meta = fs.readFileMeta(alloc, entry.meta_lba) catch {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+
+                // Walk `meta` extents to map `entry.offset / block_size` to a block address.
+                // Adjust `block_size` and extent fields to match your filesystem types.
+                const block_size: usize = fs.superblock.block_size;
+                // Reject a bad value before it is used
+                if (block_size == 0 or block_size > read_scratch.len) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+                var target_block_idx: u64 = entry.offset / block_size;
+                var phys_block: ?u64 = null;
+
+                const extent_count = @min(meta.extent_count, meta.extents.len);
+                for (meta.extents[0..extent_count]) |ext| { // or slice/iterator on your FileMeta
+                    if (target_block_idx < ext.block_count) {
+                        phys_block = ext.start_block + target_block_idx;
+                        break;
+                    }
+                    target_block_idx -= ext.block_count;
+                }
+
+                const block_lba = phys_block orelse {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+
+                const block_size_usize: usize = @intCast(block_size);
+
+                _ = fs.readBlocksWithTelemetry(block_lba, read_scratch[0..block_size_usize]) catch {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                };
+
+                const block_offset: usize = @intCast(entry.offset % block_size);
+                const remaining_in_block: usize = block_size - block_offset;
+                const remaining_in_file: usize = @intCast(entry.size - entry.offset);
+                const to_copy: usize = @min(len, @min(remaining_in_block, remaining_in_file));
+
+                @memcpy(user_buf[0..to_copy], read_scratch[block_offset .. block_offset + to_copy]);
+                entry.offset += to_copy;
+
+                ctx.rax = @as(u64, to_copy);
+                return stack_ptr;
+            },
+            // -----------------------------------------------------------------
+            // SYSCALL 10 - CLOSE FILE
+            // -----------------------------------------------------------------
+            //
+            // Closes an open file descriptor for the current task.
+            //
+            // Parameters:
+            //   rdi = file descriptor (index into open_files)
+            //
+            // Returns:
+            //   rax = 0 on success,
+            //         or 0xFFFFFFFFFFFFFFFF on error:
+            //           - fd >= MAX_FDS
+            //           - fd is not currently in use
+            //
+            10 => {
+                const fd: usize = @intCast(ctx.rdi);
+
+                if (fd >= MAX_FDS) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                const entry = &open_files[manager.current_task_idx][fd];
+                if (!entry.in_use) {
+                    ctx.rax = std.math.maxInt(u64);
+                    return stack_ptr;
+                }
+
+                entry.* = .{};
+                ctx.rax = 0;
+                return stack_ptr;
+            },
             // Unknown syscall.
             //
             // Ignored safely to preserve system stability.
