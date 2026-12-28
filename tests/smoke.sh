@@ -204,6 +204,9 @@ sleep 1
 type_line "spawn prog1 again"
 check "system still runs programs after del" "arg: again" "$CMD_TIMEOUT"
 
+type_line "spawn readtest"
+check "file open, read and close work" "readtest: PASS" "$CMD_TIMEOUT"
+
 # Directory entries beyond the first block. The root directory holds about
 # five entries per block and prog1, hello and kbecho already use three, so
 # by f4 the entries are in the second block. mv with a relative name used

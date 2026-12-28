@@ -174,6 +174,7 @@ pub const Task = struct {
 /// TODO: tighten this once kernel tasks stop using syscalls.
 pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     if (len == 0) return null;
+    if (resolveUserStack(task, addr, len)) |b| return b;
 
     // Reject ranges that wrap around the address space.
     const end = std.math.add(usize, addr, len) catch return null;
@@ -223,19 +224,24 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     return null;
 }
 
-/// Like resolveUserRange, but only returns memory the task may write to.
-/// For ring 3 tasks that is currently just the user stack.
-fn resolveUserWritable(task: *const Task, addr: usize, len: usize) ?[]u8 {
-    if (task.pml4_phys == 0) return resolveUserRange(task, addr, len);
-    if (len == 0 or task.user_stack_frames == 0) return null;
+/// The kernel's view of a range on the ring 3 user stack, or null.
+fn resolveUserStack(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (task.user_stack_frames == 0) return null;
 
     const end = std.math.add(usize, addr, len) catch return null;
     const base = address_space.USER_STACK_BASE;
-    const size = task.user_stack_frames * 4096;
-    if (addr < base or end > base + size) return null;
+    if (addr < base or end > base + task.user_stack_frames * 4096) return null;
 
     const virt = memory.physToVirt(task.user_stack_phys + (addr - base));
     return @as([*]u8, @ptrFromInt(virt))[0..len];
+}
+
+/// Like resolveUserRange, but only returns memory the task may write to.
+/// For ring 3 tasks that is currently just the user stack.
+fn resolveUserWritable(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (len == 0) return null;
+    if (task.pml4_phys == 0) return resolveUserRange(task, addr, len);
+    return resolveUserStack(task, addr, len);
 }
 
 pub const Scheduler = struct {
@@ -1029,7 +1035,7 @@ pub const Scheduler = struct {
 
                 const buf: []u8 = blk: {
                     if (manager.tasks[manager.current_task_idx]) |*t| {
-                        if (resolveUserRange(t, ctx.rdi, len)) |b| {
+                        if (resolveUserWritable(t, ctx.rdi, len)) |b| {
                             break :blk b;
                         }
                     }
