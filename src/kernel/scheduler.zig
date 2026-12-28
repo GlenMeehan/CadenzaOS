@@ -223,6 +223,21 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     return null;
 }
 
+/// Like resolveUserRange, but only returns memory the task may write to.
+/// For ring 3 tasks that is currently just the user stack.
+fn resolveUserWritable(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (task.pml4_phys == 0) return resolveUserRange(task, addr, len);
+    if (len == 0 or task.user_stack_frames == 0) return null;
+
+    const end = std.math.add(usize, addr, len) catch return null;
+    const base = address_space.USER_STACK_BASE;
+    const size = task.user_stack_frames * 4096;
+    if (addr < base or end > base + size) return null;
+
+    const virt = memory.physToVirt(task.user_stack_phys + (addr - base));
+    return @as([*]u8, @ptrFromInt(virt))[0..len];
+}
+
 pub const Scheduler = struct {
     /// Scheduler task table.
     tasks: [config.scheduler.max_tasks]?Task,
@@ -1174,7 +1189,7 @@ pub const Scheduler = struct {
 
                 const user_buf: []u8 = blk: {
                     if (manager.tasks[manager.current_task_idx]) |*t| {
-                        if (resolveUserRange(t, ctx.rsi, len)) |b| {
+                        if (resolveUserWritable(t, ctx.rsi, len)) |b| {
                             break :blk b;
                         }
                     }
