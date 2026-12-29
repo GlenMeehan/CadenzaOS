@@ -179,6 +179,16 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     // Reject ranges that wrap around the address space.
     const end = std.math.add(usize, addr, len) catch return null;
 
+    // Ring 3 tasks may only name their user mappings.
+    // The user stack was already checked above.
+    if (task.pml4_phys != 0) {
+        const code = task.code_mem orelse return null;
+        const user_end = std.math.add(usize, address_space.USER_BASE, code.len) catch return null;
+        if (addr < address_space.USER_BASE or end > user_end) return null;
+        const off = addr - address_space.USER_BASE;
+        return code.ptr[off .. off + len];
+    }
+
     if (task.code_mem) |code| {
         if (task.code_phys != 0) {
             if (addr >= task.code_phys and end <= task.code_phys + code.len) {
