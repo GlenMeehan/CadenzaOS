@@ -47,6 +47,22 @@ fn printChar(char: u64, colour: u64) void {
     );
 }
 
+fn drawImage(x: u64, y: u64, width: u64, height: u64, data: []const u8) u64 {
+    var ret: u64 = undefined;
+    asm volatile (
+        \\ int $0x80
+        : [ret] "={rax}" (ret),
+        : [sys] "{rax}" (@as(u64, 11)),
+          [x] "{rdi}" (x),
+          [y] "{rsi}" (y),
+          [w] "{rdx}" (width),
+          [h] "{r10}" (height),
+          [ptr] "{r8}" (@as(u64, @intFromPtr(data.ptr))),
+          [len] "{r9}" (@as(u64, data.len)),
+        : .{ .memory = true, .rcx = true, .r11 = true });
+    return ret;
+}
+
 fn exitTask() noreturn {
     asm volatile (
         \\ int $0x80
@@ -74,6 +90,30 @@ export fn _start(argc: u64, argv: [*]const [*:0]const u8) callconv(.c) void {
     printString("Fractals starting in Ring: ", COLOUR);
     printChar('0' + @as(u64, ring), COLOUR);
     printString("\n", COLOUR);
+
+    // 100 pixels * 3 bytes (R, G, B) = 300 bytes for a 1-pixel-tall row
+    const width: u64 = 100;
+    const height: u64 = 1;
+    var red_row: [300]u8 = undefined;
+
+    var px: usize = 0;
+    while (px < 100) : (px += 1) {
+        red_row[px * 3 + 0] = 255;
+        red_row[px * 3 + 1] = 0;
+        red_row[px * 3 + 2] = 0;
+    }
+
+    // 1. Short red line at x = 100, y = 400
+    const rc1 = drawImage(100, 400, width, height, red_row[0..]);
+    if (rc1 != 0) {
+        printString("drawImage (100, 400) rejected\n", COLOUR);
+    }
+
+    // 2. Clipped red line near right edge at x = 1000, y = 400
+    const rc2 = drawImage(770, 400, width, height, red_row[0..]);
+    if (rc2 != 0) {
+        printString("drawImage (770, 400) rejected\n", COLOUR);
+    }
 
     // Placeholder for your Mandelbrot loop...
     printString("Mandelbrot calculation complete!\n", COLOUR);

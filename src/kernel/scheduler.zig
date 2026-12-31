@@ -19,6 +19,7 @@ const serial = @import("drivers/serial.zig");
 const keyboard = @import("inputs/keyboard.zig");
 const address_space = @import("address_space.zig");
 const fs_access = @import("fs_access.zig");
+const fb = @import("framebuffer.zig");
 
 /// Physical scratch page used by the binary loader and task-launch
 /// infrastructure.
@@ -818,7 +819,275 @@ pub const Scheduler = struct {
         // Return the saved context of the task that should resume.
         return manager.tasks[next_idx].?.stack_ptr;
     }
+    // -----------------------------------------------------------------
+    // SYSCALL 8 - OPEN FILE FUNCTION call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Opens a file and returns a descriptor for the current task.
+    //
+    // Parameters:
+    //   rdi = pointer to the path string in user space
+    //   rsi = path length in bytes (1..64)
+    //
+    // Returns:
+    //   rax = file descriptor (index into open_files),
+    //         or 0xFFFFFFFFFFFFFFFF on error:
+    //           - rsi out of range
+    //           - rdi does not point to a valid user range
+    //           - path contains '/' or '..'
+    //           - file not found or is a directory
+    //           - no free descriptor (the table has MAX_FDS entries)
+    //
+    // Only files in the root directory are supported for now. Names containing
+    // '/' or '..' are rejected, so a program cannot name a subdirectory or
+    // walk upwards.
+    noinline fn sysOpen(ctx: *InterruptContext) void {
+        const len: usize = ctx.rsi;
+        if (len == 0 or len > 64) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
 
+        var path_buf: [64]u8 = undefined;
+        {
+            if (manager.tasks[manager.current_task_idx]) |*t| {
+                if (resolveUserRange(t, ctx.rdi, len)) |user_slice| {
+                    @memcpy(path_buf[0..len], user_slice);
+                } else {
+                    ctx.rax = std.math.maxInt(u64);
+                    return;
+                }
+            } else {
+                ctx.rax = std.math.maxInt(u64);
+                return;
+            }
+        }
+
+        const path = path_buf[0..len];
+        if (std.mem.indexOfScalar(u8, path, '/') != null or std.mem.indexOf(u8, path, "..") != null) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        // Get the filesystem and an allocator
+        const fs = fs_access.fs orelse {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+        const alloc = fs_access.allocator();
+
+        // Find the file
+        const entry = fs.findFile(alloc, fs.superblock.root_dir_extent_start, path) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        // Read its metadata and reject directories
+        const meta = fs.readFileMeta(alloc, entry.meta_extent.start_block) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+        if (meta.file_type != .File) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        // Fill the first free slot in open_files[manager.current_task_idx]
+        const row = &open_files[manager.current_task_idx];
+        for (row, 0..) |*f, i| {
+            if (!f.in_use) {
+                f.* = .{
+                    .in_use = true,
+                    .meta_lba = entry.meta_extent.start_block,
+                    .size = meta.size_bytes,
+                    .offset = 0,
+                };
+                ctx.rax = i;
+                return;
+            }
+        }
+        ctx.rax = std.math.maxInt(u64); // table full
+    }
+
+    // -----------------------------------------------------------------
+    // SYSCALL 9 - READ FILE - call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Reads bytes from an open file descriptor into a user buffer.
+    //
+    // Parameters:
+    //   rdi = file descriptor (index into open_files)
+    //   rsi = destination buffer address in user space
+    //   rdx = maximum number of bytes to read
+    //
+    // Returns:
+    //   rax = number of bytes read (0 on EOF or len == 0),
+    //         or 0xFFFFFFFFFFFFFFFF on error
+    //
+    noinline fn sysRead(ctx: *InterruptContext) void {
+        const fd: usize = @intCast(ctx.rdi);
+        if (fd >= MAX_FDS) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        const entry = &open_files[manager.current_task_idx][fd];
+        if (!entry.in_use) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        const len: usize = @intCast(ctx.rdx);
+        if (len == 0) {
+            ctx.rax = 0;
+            return;
+        }
+
+        const user_buf: []u8 = blk: {
+            if (manager.tasks[manager.current_task_idx]) |*t| {
+                if (resolveUserWritable(t, ctx.rsi, len)) |b| {
+                    break :blk b;
+                }
+            }
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        if (entry.offset >= entry.size) {
+            ctx.rax = 0;
+            return;
+        }
+
+        const fs = fs_access.fs orelse {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+        const alloc = fs_access.allocator();
+
+        const meta = fs.readFileMeta(alloc, entry.meta_lba) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        // Walk `meta` extents to map `entry.offset / block_size` to a block address.
+        const block_size: usize = fs.superblock.block_size;
+        if (block_size == 0 or block_size > read_scratch.len) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+        var target_block_idx: u64 = entry.offset / block_size;
+        var phys_block: ?u64 = null;
+
+        const extent_count = @min(meta.extent_count, meta.extents.len);
+        for (meta.extents[0..extent_count]) |ext| {
+            if (target_block_idx < ext.block_count) {
+                phys_block = ext.start_block + target_block_idx;
+                break;
+            }
+            target_block_idx -= ext.block_count;
+        }
+
+        const block_lba = phys_block orelse {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        const block_size_usize: usize = @intCast(block_size);
+
+        _ = fs.readBlocksWithTelemetry(block_lba, read_scratch[0..block_size_usize]) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        const block_offset: usize = @intCast(entry.offset % block_size);
+        const remaining_in_block: usize = block_size - block_offset;
+        const remaining_in_file: usize = @intCast(entry.size - entry.offset);
+        const to_copy: usize = @min(len, @min(remaining_in_block, remaining_in_file));
+
+        @memcpy(user_buf[0..to_copy], read_scratch[block_offset .. block_offset + to_copy]);
+        entry.offset += to_copy;
+
+        ctx.rax = @as(u64, to_copy);
+    }
+    // -----------------------------------------------------------------
+    // SYSCALL 10 - CLOSE FILE - call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Closes an open file descriptor for the current task.
+    //
+    // Parameters:
+    //   rdi = file descriptor (index into open_files)
+    //
+    // Returns:
+    //   rax = 0 on success,
+    //         or 0xFFFFFFFFFFFFFFFF on error:
+    //           - fd >= MAX_FDS
+    //           - fd is not currently in use
+    //
+    noinline fn sysClose(ctx: *InterruptContext) void {
+        const fd: usize = @intCast(ctx.rdi);
+
+        if (fd >= MAX_FDS) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        const entry = &open_files[manager.current_task_idx][fd];
+        if (!entry.in_use) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        entry.* = .{};
+        ctx.rax = 0;
+    }
+    // -----------------------------------------------------------------
+    // SYSCALL 11 - DRAW IMAGE - call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Draws a raw 24-bit RGB image buffer onto the framebuffer at
+    // the requested position, clipping to screen bounds.
+    //
+    // Parameters:
+    //   rdi = x coordinate on screen
+    //   rsi = y coordinate on screen
+    //   rdx = image width in pixels
+    //   r10 = image height in pixels
+    //   r8  = pointer to packed RGB byte buffer
+    //   r9  = byte length of buffer
+    //
+    // Returns:
+    //   rax = 0 on success,
+    //         or error / ignored on invalid arguments:
+    //           - zero width or height
+    //           - dimension or byte-length overflow / too small
+    //           - invalid or out-of-range user pointer
+    noinline fn sysDrawImage(ctx: *InterruptContext) void {
+        ctx.rax = std.math.maxInt(u64);
+        const x: u32 = @truncate(ctx.rdi);
+        const y: u32 = @truncate(ctx.rsi);
+        const w: u32 = @truncate(ctx.rdx);
+        const h: u32 = @truncate(ctx.r10);
+        const ptr: u64 = ctx.r8;
+        const len: usize = @intCast(ctx.r9);
+
+        if (w == 0 or h == 0) return;
+
+        const px_mul = @mulWithOverflow(@as(usize, w), @as(usize, h));
+        if (px_mul[1] != 0) return;
+        const req_bytes = @mulWithOverflow(px_mul[0], @as(usize, 3));
+        if (req_bytes[1] != 0 or len < req_bytes[0]) return;
+
+        //const end_add = @addWithOverflow(ptr, @as(u64, len));
+        //if (end_add[1] != 0) return;
+
+        if (manager.tasks[manager.current_task_idx]) |*t| {
+            if (resolveUserRange(t, ptr, len)) |slice| {
+                fb.drawImage(x, y, w, h, slice);
+                ctx.rax = 0;
+            }
+        }
+    }
     /// System-call dispatcher for interrupt vector 0x80.
     ///
     /// Receives a saved interrupt context, performs the requested
@@ -887,6 +1156,7 @@ pub const Scheduler = struct {
                     }
 
                     serial.writeString("SYS1: rejected bad buffer\n");
+
                     return stack_ptr;
                 };
 
@@ -903,7 +1173,6 @@ pub const Scheduler = struct {
 
                 return stack_ptr;
             },
-
             // -----------------------------------------------------------------
             //  SYSCALL 2 - GET_SCRATCH_BYTE
             // -----------------------------------------------------------------
@@ -1083,226 +1352,30 @@ pub const Scheduler = struct {
             // SYSCALL 8 - OPEN FILE
             // -----------------------------------------------------------------
             //
-            // Opens a file and returns a descriptor for the current task.
-            //
-            // Parameters:
-            //   rdi = pointer to the path string in user space
-            //   rsi = path length in bytes (1..64)
-            //
-            // Returns:
-            //   rax = file descriptor (index into open_files),
-            //         or 0xFFFFFFFFFFFFFFFF on error:
-            //           - rsi out of range
-            //           - rdi does not point to a valid user range
-            //           - path contains '/' or '..'
-            //           - file not found or is a directory
-            //           - no free descriptor (the table has MAX_FDS entries)
-            //
-            // Only files in the root directory are supported for now. Names containing
-            // '/' or '..' are rejected, so a program cannot name a subdirectory or
-            // walk upwards.
             8 => {
-                const len: usize = ctx.rsi;
-                if (len == 0 or len > 64) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                var path_buf: [64]u8 = undefined;
-                {
-                    if (manager.tasks[manager.current_task_idx]) |*t| {
-                        if (resolveUserRange(t, ctx.rdi, len)) |user_slice| {
-                            @memcpy(path_buf[0..len], user_slice);
-                        } else {
-                            ctx.rax = std.math.maxInt(u64);
-                            return stack_ptr;
-                        }
-                    } else {
-                        ctx.rax = std.math.maxInt(u64);
-                        return stack_ptr;
-                    }
-                }
-
-                const path = path_buf[0..len];
-                if (std.mem.indexOfScalar(u8, path, '/') != null or std.mem.indexOf(u8, path, "..") != null) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                //Get the filesystem and an allocator
-                const fs = fs_access.fs orelse {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-                const alloc = fs_access.allocator();
-
-                //Find the file
-                const entry = fs.findFile(alloc, fs.superblock.root_dir_extent_start, path) catch {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-
-                //Read its metadata and reject directories
-                const meta = fs.readFileMeta(alloc, entry.meta_extent.start_block) catch {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-                if (meta.file_type != .File) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                //Fill the first free slot in open_files[manager.current_task_idx
-                const row = &open_files[manager.current_task_idx];
-                for (row, 0..) |*f, i| {
-                    if (!f.in_use) {
-                        f.* = .{
-                            .in_use = true,
-                            .meta_lba = entry.meta_extent.start_block,
-                            .size = meta.size_bytes,
-                            .offset = 0,
-                        };
-                        ctx.rax = i;
-                        return stack_ptr;
-                    }
-                }
-                ctx.rax = std.math.maxInt(u64); // table full
+                sysOpen(ctx);
                 return stack_ptr;
             },
             // -----------------------------------------------------------------
             // SYSCALL 9 - READ FILE
             // -----------------------------------------------------------------
-            //
-            // Reads bytes from an open file descriptor into a user buffer.
-            //
-            // Parameters:
-            //   rdi = file descriptor (index into open_files)
-            //   rsi = destination buffer address in user space
-            //   rdx = maximum number of bytes to read
-            //
-            // Returns:
-            //   rax = number of bytes read (0 on EOF or len == 0),
-            //         or 0xFFFFFFFFFFFFFFFF on error
-            //
             9 => {
-                const fd: usize = @intCast(ctx.rdi);
-                if (fd >= MAX_FDS) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                const entry = &open_files[manager.current_task_idx][fd];
-                if (!entry.in_use) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                const len: usize = @intCast(ctx.rdx);
-                if (len == 0) {
-                    ctx.rax = 0;
-                    return stack_ptr;
-                }
-
-                const user_buf: []u8 = blk: {
-                    if (manager.tasks[manager.current_task_idx]) |*t| {
-                        if (resolveUserWritable(t, ctx.rsi, len)) |b| {
-                            break :blk b;
-                        }
-                    }
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-
-                if (entry.offset >= entry.size) {
-                    ctx.rax = 0;
-                    return stack_ptr;
-                }
-
-                const fs = fs_access.fs orelse {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-                const alloc = fs_access.allocator();
-
-                const meta = fs.readFileMeta(alloc, entry.meta_lba) catch {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-
-                // Walk `meta` extents to map `entry.offset / block_size` to a block address.
-                // Adjust `block_size` and extent fields to match your filesystem types.
-                const block_size: usize = fs.superblock.block_size;
-                // Reject a bad value before it is used
-                if (block_size == 0 or block_size > read_scratch.len) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-                var target_block_idx: u64 = entry.offset / block_size;
-                var phys_block: ?u64 = null;
-
-                const extent_count = @min(meta.extent_count, meta.extents.len);
-                for (meta.extents[0..extent_count]) |ext| { // or slice/iterator on your FileMeta
-                    if (target_block_idx < ext.block_count) {
-                        phys_block = ext.start_block + target_block_idx;
-                        break;
-                    }
-                    target_block_idx -= ext.block_count;
-                }
-
-                const block_lba = phys_block orelse {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-
-                const block_size_usize: usize = @intCast(block_size);
-
-                _ = fs.readBlocksWithTelemetry(block_lba, read_scratch[0..block_size_usize]) catch {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                };
-
-                const block_offset: usize = @intCast(entry.offset % block_size);
-                const remaining_in_block: usize = block_size - block_offset;
-                const remaining_in_file: usize = @intCast(entry.size - entry.offset);
-                const to_copy: usize = @min(len, @min(remaining_in_block, remaining_in_file));
-
-                @memcpy(user_buf[0..to_copy], read_scratch[block_offset .. block_offset + to_copy]);
-                entry.offset += to_copy;
-
-                ctx.rax = @as(u64, to_copy);
+                sysRead(ctx);
                 return stack_ptr;
             },
             // -----------------------------------------------------------------
             // SYSCALL 10 - CLOSE FILE
             // -----------------------------------------------------------------
-            //
-            // Closes an open file descriptor for the current task.
-            //
-            // Parameters:
-            //   rdi = file descriptor (index into open_files)
-            //
-            // Returns:
-            //   rax = 0 on success,
-            //         or 0xFFFFFFFFFFFFFFFF on error:
-            //           - fd >= MAX_FDS
-            //           - fd is not currently in use
-            //
             10 => {
-                const fd: usize = @intCast(ctx.rdi);
-
-                if (fd >= MAX_FDS) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                const entry = &open_files[manager.current_task_idx][fd];
-                if (!entry.in_use) {
-                    ctx.rax = std.math.maxInt(u64);
-                    return stack_ptr;
-                }
-
-                entry.* = .{};
-                ctx.rax = 0;
+                sysClose(ctx);
+                return stack_ptr;
+            },
+            // -----------------------------------------------------------------
+            // SYSCALL 11 - DRAW IMAGE
+            // -----------------------------------------------------------------
+            //
+            11 => {
+                sysDrawImage(ctx);
                 return stack_ptr;
             },
             // Unknown syscall.

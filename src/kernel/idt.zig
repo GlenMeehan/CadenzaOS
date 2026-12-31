@@ -161,6 +161,7 @@ pub fn init() void {
 /// specific exception state into a common (vector, error_code) form.
 fn exceptionHandler(num: u64, error_code: u64, cs: u64, rip: u64) noreturn {
     vga.clearScreen(15, 4);
+    const cr2 = memory.readCr2();
 
     var buf: [16]u8 = undefined;
 
@@ -183,6 +184,8 @@ fn exceptionHandler(num: u64, error_code: u64, cs: u64, rip: u64) noreturn {
     serial.writeString(conv.toHex(u64, cs, bufcs[0..]));
     serial.writeString(" rip=");
     serial.writeString(conv.toHex(u64, rip, bufcs[0..]));
+    serial.writeString(" cr2=");
+    serial.writeString(conv.toHex(u64, cr2, bufcs[0..]));
     serial.writeString("\n");
 
     while (true) {

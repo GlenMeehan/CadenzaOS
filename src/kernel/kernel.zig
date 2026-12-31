@@ -117,7 +117,7 @@ var shell_stack_buf: [65536]u8 align(16) = @splat(0);
 ///Dedicated ring0 stack.
 ///
 ///This is what RSP0 points to in TSS setup for ring3 implementation
-var ring0_stack: [16 * 1024]u8 align(16) = undefined;
+var ring0_stack: [64 * 1024]u8 align(16) = undefined;
 
 extern const _kernel_end: u8;
 extern fn isr80_stub() callconv(.c) void;
