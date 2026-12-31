@@ -396,14 +396,24 @@ pub fn drawRectOutline(x: u32, y: u32, width: u32, height: u32, color: u32) void
 ///
 /// The input buffer is expected to contain tightly packed RGB triplets
 /// in row-major order.
+/// Clips image if overflows passed end of row.
 pub fn drawImage(x: u32, y: u32, img_width: u32, img_height: u32, data: []const u8) void {
-    const expected_len: usize = @as(usize, img_width) * @as(usize, img_height) * 3;
-    if (data.len < expected_len) return;
+    const pixel_count = @mulWithOverflow(@as(usize, img_width), @as(usize, img_height));
+    if (pixel_count[1] != 0) return;
+
+    const expected_len = @mulWithOverflow(pixel_count[0], @as(usize, 3));
+    if (expected_len[1] != 0 or data.len < expected_len[0]) return;
+
+    // Skip if completely outside framebuffer
+    if (x >= fb_width or y >= fb_height) return;
+
+    const max_w: u32 = @min(img_width, fb_width - x);
+    const max_h: u32 = @min(img_height, fb_height - y);
 
     var py: u32 = 0;
-    while (py < img_height) : (py += 1) {
+    while (py < max_h) : (py += 1) {
         var px: u32 = 0;
-        while (px < img_width) : (px += 1) {
+        while (px < max_w) : (px += 1) {
             const idx: usize =
                 @as(usize, py) * @as(usize, img_width) * 3 +
                 @as(usize, px) * 3;
