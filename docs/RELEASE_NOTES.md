@@ -1,3 +1,34 @@
+# CadenzaOS 0.9.0
+
+The first release with ring 3 programs.
+
+## Added
+- **Ring 3 (opt-in):** programs that set the user-mode header flag run in their own address space. A fault kills only that program.
+- **File syscalls:** open (8), read (9) and close (10), for files in the root directory.
+- **Drawing:** syscall 11 draws an RGB image. `fractals` uses it to draw a Mandelbrot set.
+- New test programs: `crash` and `readtest`.
+
+## Changes
+- Faster framebuffer scrolling.
+- New disk layout, with more room for the kernel.
+
+## Fixed
+- A kernel stack overflow in the syscall handler that could overwrite program memory.
+- CPU exceptions are now reported instead of silently resetting the machine.
+
+## Upgrading
+- Start from a fresh disk image (`./build.sh clean && ./build.sh`). The filesystem partition has moved.
+
+## Known issues
+- Memory protection is partial: programs without the flag run in ring 0.
+- SSE registers are not saved on interrupts or task switches.
+- Ring 3 programs have no writable globals or `.bss`.
+- Choosing a `fractals` palette from the keyboard does not work yet.
+- Scrolling is still slow on the OptiPlex.
+- There are no stack guard pages.
+
+**Full changelog:** https://github.com/GlenMeehan/CadenzaOS/compare/v0.8.0...v0.9.0
+
 # CadenzaOS 0.8.0
 
 CadenzaOS now builds with Zig 0.17.1. Zig 0.16.0 is no longer supported.

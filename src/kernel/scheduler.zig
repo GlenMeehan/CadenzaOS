@@ -17,6 +17,9 @@ const vga = @import("vga.zig");
 const conv = @import("convert.zig");
 const serial = @import("drivers/serial.zig");
 const keyboard = @import("inputs/keyboard.zig");
+const address_space = @import("address_space.zig");
+const fs_access = @import("fs_access.zig");
+const fb = @import("framebuffer.zig");
 
 /// Physical scratch page used by the binary loader and task-launch
 /// infrastructure.
@@ -32,6 +35,9 @@ pub const MAX_ARGS: usize = 8;
 
 /// Maximum combined argument storage size, including NUL terminators.
 pub const MAX_ARG_BYTES: usize = 512;
+
+/// Buffer for syscall 9 - READ
+var read_scratch: [4096]u8 = undefined;
 
 /// Scheduler-visible task states.
 pub const TaskState = enum {
@@ -108,6 +114,16 @@ pub const InterruptContext = packed struct {
     ss: u64,
 };
 
+/// One open file in a task's descriptor table.
+pub const OpenFile = struct {
+    in_use: bool = false,
+    meta_lba: u64 = 0, // where the file's metadata lives
+    size: u64 = 0, // file size in bytes
+    offset: u64 = 0, // current read position
+};
+
+pub const MAX_FDS: usize = 4;
+
 /// Scheduler-owned task record.
 pub const Task = struct {
     /// Unique task identifier.
@@ -130,6 +146,13 @@ pub const Task = struct {
 
     /// Physical location of the loaded executable image.
     code_phys: usize = 0,
+
+    /// Physical address of this task's PML4 (0 = uses the kernel's tables).
+    pml4_phys: usize = 0,
+
+    /// Physical start and frame count of the user stack (0 = none).
+    user_stack_phys: usize = 0,
+    user_stack_frames: usize = 0,
 };
 
 /// Resolve a task-supplied address range into a kernel-virtual slice.
@@ -141,8 +164,9 @@ pub const Task = struct {
 /// Accepted forms, checked in this order:
 ///   1. Physical address inside the loaded code image
 ///   2. Higher-half virtual address inside the loaded code image
-///   3. Bare offset into the loaded code image (programs are linked at 0)
-///   4. Higher-half virtual address inside the task stack, below the
+///   3. Address inside the program's user mapping (USER_BASE + offset)
+///   4. Bare offset into the loaded code image (programs are linked at 0)
+///   5. Higher-half virtual address inside the task stack, below the
 ///      reserved interrupt-context save area
 ///
 /// Tasks with no loaded code image are kernel-created tasks. They keep
@@ -151,9 +175,20 @@ pub const Task = struct {
 /// TODO: tighten this once kernel tasks stop using syscalls.
 pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     if (len == 0) return null;
+    if (resolveUserStack(task, addr, len)) |b| return b;
 
     // Reject ranges that wrap around the address space.
     const end = std.math.add(usize, addr, len) catch return null;
+
+    // Ring 3 tasks may only name their user mappings.
+    // The user stack was already checked above.
+    if (task.pml4_phys != 0) {
+        const code = task.code_mem orelse return null;
+        const user_end = std.math.add(usize, address_space.USER_BASE, code.len) catch return null;
+        if (addr < address_space.USER_BASE or end > user_end) return null;
+        const off = addr - address_space.USER_BASE;
+        return code.ptr[off .. off + len];
+    }
 
     if (task.code_mem) |code| {
         if (task.code_phys != 0) {
@@ -167,6 +202,12 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
 
         if (addr >= virt_base and end <= virt_base + code.len) {
             const off = addr - virt_base;
+            return code.ptr[off .. off + len];
+        }
+
+        const user_end = std.math.add(usize, address_space.USER_BASE, code.len) catch return null;
+        if (addr >= address_space.USER_BASE and end <= user_end) {
+            const off = addr - address_space.USER_BASE;
             return code.ptr[off .. off + len];
         }
 
@@ -192,6 +233,26 @@ pub fn resolveUserRange(task: *const Task, addr: usize, len: usize) ?[]u8 {
     }
 
     return null;
+}
+
+/// The kernel's view of a range on the ring 3 user stack, or null.
+fn resolveUserStack(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (task.user_stack_frames == 0) return null;
+
+    const end = std.math.add(usize, addr, len) catch return null;
+    const base = address_space.USER_STACK_BASE;
+    if (addr < base or end > base + task.user_stack_frames * 4096) return null;
+
+    const virt = memory.physToVirt(task.user_stack_phys + (addr - base));
+    return @as([*]u8, @ptrFromInt(virt))[0..len];
+}
+
+/// Like resolveUserRange, but only returns memory the task may write to.
+/// For ring 3 tasks that is currently just the user stack.
+fn resolveUserWritable(task: *const Task, addr: usize, len: usize) ?[]u8 {
+    if (len == 0) return null;
+    if (task.pml4_phys == 0) return resolveUserRange(task, addr, len);
+    return resolveUserStack(task, addr, len);
 }
 
 pub const Scheduler = struct {
@@ -255,6 +316,7 @@ pub const Scheduler = struct {
             .code_mem = null,
             .code_phys = 0,
         };
+        clearFds(slot);
     }
 
     /// Create and register a new scheduler-managed task.
@@ -416,7 +478,98 @@ pub const Scheduler = struct {
             .code_mem = code_mem,
             .code_phys = code_phys,
         };
+        clearFds(slot.?);
+        return slot.?;
+    }
 
+    /// Create a task that will run in ring 3 in its own address space.
+    ///
+    /// The caller creates the address space (createAddressSpace), maps the
+    /// program (mapUserImage) and the user stack (mapUserStack) first, and
+    /// passes the results in.
+    ///
+    /// Ownership: the caller owns pml4_phys and the user stack frames. If this
+    /// function returns an error, the caller must free them
+    /// (destroyAddressSpace and bm.freeContiguous). On success they belong to
+    /// the task and are freed when it dies.
+    ///
+    /// code_mem must be the virtual (higher-half) slice of the program frames,
+    /// not a physical address.
+    ///
+    /// stack_mem is the kernel-side save area for this task. It is not mapped
+    /// into the user address space and must never get PAGE_USER.
+    ///
+    /// argv is not supported yet: rdi and rsi are 0 when the program starts.
+    pub fn registerUserTask(
+        self: *Scheduler,
+        code_mem: []u8,
+        code_phys: usize,
+        entry_offset: usize,
+        pml4_phys: usize,
+        user_stack_phys: usize,
+        user_stack_frames: usize,
+    ) !usize {
+        // 1. Locate the first unused task slot.
+        var slot: ?usize = null;
+
+        for (0..self.tasks.len) |i| {
+            if (self.tasks[i] == null) {
+                slot = i;
+                break;
+            }
+        }
+
+        if (slot == null) return error.NoTaskSlotsAvailable;
+
+        const id = self.nextId();
+
+        // 2. Allocate and zero a kernel-side stack_mem.
+        const phys_addr =
+            bm.allocContiguous(TASK_STACK_PAGES) orelse return error.OutOfMemory;
+        errdefer bm.freeContiguous(phys_addr, TASK_STACK_PAGES);
+
+        const virt_addr = memory.physToVirt(phys_addr);
+
+        const stack_buf =
+            @as([*]u8, @ptrFromInt(virt_addr))[0 .. bm.PAGE_SIZE * TASK_STACK_PAGES];
+
+        @memset(stack_buf, 0);
+
+        // 3. Build the initial InterruptContext frame at the save area.
+        const stack_top = @intFromPtr(stack_buf.ptr) + stack_buf.len;
+        const save_area =
+            (stack_top - @sizeOf(InterruptContext)) & ~@as(usize, 15);
+        const initial_sp = save_area;
+
+        const context_ptr = @as(*InterruptContext, @ptrFromInt(initial_sp));
+
+        const info = @typeInfo(InterruptContext).@"struct";
+        inline for (info.field_names) |name| {
+            @field(context_ptr, name) = 0;
+        }
+
+        // User code is mapped at address_space.USER_BASE + entry_offset,
+        // and user stack grows down from address_space.USER_STACK_TOP.
+        context_ptr.rip = address_space.USER_BASE + entry_offset;
+        context_ptr.cs = address_space.USER_CS; // user code, DPL 3
+        context_ptr.rflags = 0x202; // Interrupts enabled (IF=1)
+        context_ptr.rsp = address_space.USER_STACK_TOP;
+        context_ptr.ss = address_space.USER_SS; // user data, DPL 3
+
+        // 4. Register the Task with the new user address space and stack fields.
+        self.tasks[slot.?] = Task{
+            .id = id,
+            .stack_ptr = initial_sp,
+            .state = .Ready,
+            .wake_tick = 0,
+            .stack_mem = stack_buf,
+            .code_mem = code_mem,
+            .code_phys = code_phys,
+            .pml4_phys = pml4_phys,
+            .user_stack_phys = user_stack_phys,
+            .user_stack_frames = user_stack_frames,
+        };
+        clearFds(slot.?);
         return slot.?;
     }
 
@@ -530,6 +683,7 @@ pub const Scheduler = struct {
         for (0..manager.tasks.len) |i| {
             if (manager.tasks[i]) |t| {
                 if (t.state == .Dead) {
+                    clearFds(i);
                     if (t.stack_mem) |mem_slice| {
                         const phys =
                             memory.virtToPhys(@intFromPtr(mem_slice.ptr));
@@ -550,7 +704,16 @@ pub const Scheduler = struct {
                         bm.freeContiguous(phys, frame_count);
                     }
 
+                    if (t.user_stack_frames != 0) {
+                        bm.freeContiguous(t.user_stack_phys, t.user_stack_frames);
+                    }
+
+                    if (t.pml4_phys != 0) {
+                        switchCr3IfNeeded(memory.kernel_pml4_phys);
+                        address_space.destroyAddressSpace(t.pml4_phys);
+                    }
                     manager.tasks[i] = null;
+                    clearFds(i);
                 }
             }
         }
@@ -623,7 +786,8 @@ pub const Scheduler = struct {
         // ---------------------------------------------------------------------
         //  ACTIVATE NEXT TASK
         // ---------------------------------------------------------------------
-
+        const next_ptr = &manager.tasks[next_idx].?;
+        switchAddressSpace(next_ptr);
         manager.current_task_idx = next_idx;
         manager.tasks[next_idx].?.state = .Running;
 
@@ -655,7 +819,275 @@ pub const Scheduler = struct {
         // Return the saved context of the task that should resume.
         return manager.tasks[next_idx].?.stack_ptr;
     }
+    // -----------------------------------------------------------------
+    // SYSCALL 8 - OPEN FILE FUNCTION call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Opens a file and returns a descriptor for the current task.
+    //
+    // Parameters:
+    //   rdi = pointer to the path string in user space
+    //   rsi = path length in bytes (1..64)
+    //
+    // Returns:
+    //   rax = file descriptor (index into open_files),
+    //         or 0xFFFFFFFFFFFFFFFF on error:
+    //           - rsi out of range
+    //           - rdi does not point to a valid user range
+    //           - path contains '/' or '..'
+    //           - file not found or is a directory
+    //           - no free descriptor (the table has MAX_FDS entries)
+    //
+    // Only files in the root directory are supported for now. Names containing
+    // '/' or '..' are rejected, so a program cannot name a subdirectory or
+    // walk upwards.
+    noinline fn sysOpen(ctx: *InterruptContext) void {
+        const len: usize = ctx.rsi;
+        if (len == 0 or len > 64) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
 
+        var path_buf: [64]u8 = undefined;
+        {
+            if (manager.tasks[manager.current_task_idx]) |*t| {
+                if (resolveUserRange(t, ctx.rdi, len)) |user_slice| {
+                    @memcpy(path_buf[0..len], user_slice);
+                } else {
+                    ctx.rax = std.math.maxInt(u64);
+                    return;
+                }
+            } else {
+                ctx.rax = std.math.maxInt(u64);
+                return;
+            }
+        }
+
+        const path = path_buf[0..len];
+        if (std.mem.indexOfScalar(u8, path, '/') != null or std.mem.indexOf(u8, path, "..") != null) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        // Get the filesystem and an allocator
+        const fs = fs_access.fs orelse {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+        const alloc = fs_access.allocator();
+
+        // Find the file
+        const entry = fs.findFile(alloc, fs.superblock.root_dir_extent_start, path) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        // Read its metadata and reject directories
+        const meta = fs.readFileMeta(alloc, entry.meta_extent.start_block) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+        if (meta.file_type != .File) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        // Fill the first free slot in open_files[manager.current_task_idx]
+        const row = &open_files[manager.current_task_idx];
+        for (row, 0..) |*f, i| {
+            if (!f.in_use) {
+                f.* = .{
+                    .in_use = true,
+                    .meta_lba = entry.meta_extent.start_block,
+                    .size = meta.size_bytes,
+                    .offset = 0,
+                };
+                ctx.rax = i;
+                return;
+            }
+        }
+        ctx.rax = std.math.maxInt(u64); // table full
+    }
+
+    // -----------------------------------------------------------------
+    // SYSCALL 9 - READ FILE - call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Reads bytes from an open file descriptor into a user buffer.
+    //
+    // Parameters:
+    //   rdi = file descriptor (index into open_files)
+    //   rsi = destination buffer address in user space
+    //   rdx = maximum number of bytes to read
+    //
+    // Returns:
+    //   rax = number of bytes read (0 on EOF or len == 0),
+    //         or 0xFFFFFFFFFFFFFFFF on error
+    //
+    noinline fn sysRead(ctx: *InterruptContext) void {
+        const fd: usize = @intCast(ctx.rdi);
+        if (fd >= MAX_FDS) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        const entry = &open_files[manager.current_task_idx][fd];
+        if (!entry.in_use) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        const len: usize = @intCast(ctx.rdx);
+        if (len == 0) {
+            ctx.rax = 0;
+            return;
+        }
+
+        const user_buf: []u8 = blk: {
+            if (manager.tasks[manager.current_task_idx]) |*t| {
+                if (resolveUserWritable(t, ctx.rsi, len)) |b| {
+                    break :blk b;
+                }
+            }
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        if (entry.offset >= entry.size) {
+            ctx.rax = 0;
+            return;
+        }
+
+        const fs = fs_access.fs orelse {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+        const alloc = fs_access.allocator();
+
+        const meta = fs.readFileMeta(alloc, entry.meta_lba) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        // Walk `meta` extents to map `entry.offset / block_size` to a block address.
+        const block_size: usize = fs.superblock.block_size;
+        if (block_size == 0 or block_size > read_scratch.len) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+        var target_block_idx: u64 = entry.offset / block_size;
+        var phys_block: ?u64 = null;
+
+        const extent_count = @min(meta.extent_count, meta.extents.len);
+        for (meta.extents[0..extent_count]) |ext| {
+            if (target_block_idx < ext.block_count) {
+                phys_block = ext.start_block + target_block_idx;
+                break;
+            }
+            target_block_idx -= ext.block_count;
+        }
+
+        const block_lba = phys_block orelse {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        const block_size_usize: usize = @intCast(block_size);
+
+        _ = fs.readBlocksWithTelemetry(block_lba, read_scratch[0..block_size_usize]) catch {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        };
+
+        const block_offset: usize = @intCast(entry.offset % block_size);
+        const remaining_in_block: usize = block_size - block_offset;
+        const remaining_in_file: usize = @intCast(entry.size - entry.offset);
+        const to_copy: usize = @min(len, @min(remaining_in_block, remaining_in_file));
+
+        @memcpy(user_buf[0..to_copy], read_scratch[block_offset .. block_offset + to_copy]);
+        entry.offset += to_copy;
+
+        ctx.rax = @as(u64, to_copy);
+    }
+    // -----------------------------------------------------------------
+    // SYSCALL 10 - CLOSE FILE - call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Closes an open file descriptor for the current task.
+    //
+    // Parameters:
+    //   rdi = file descriptor (index into open_files)
+    //
+    // Returns:
+    //   rax = 0 on success,
+    //         or 0xFFFFFFFFFFFFFFFF on error:
+    //           - fd >= MAX_FDS
+    //           - fd is not currently in use
+    //
+    noinline fn sysClose(ctx: *InterruptContext) void {
+        const fd: usize = @intCast(ctx.rdi);
+
+        if (fd >= MAX_FDS) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        const entry = &open_files[manager.current_task_idx][fd];
+        if (!entry.in_use) {
+            ctx.rax = std.math.maxInt(u64);
+            return;
+        }
+
+        entry.* = .{};
+        ctx.rax = 0;
+    }
+    // -----------------------------------------------------------------
+    // SYSCALL 11 - DRAW IMAGE - call from switcher function
+    // -----------------------------------------------------------------
+    //
+    // Draws a raw 24-bit RGB image buffer onto the framebuffer at
+    // the requested position, clipping to screen bounds.
+    //
+    // Parameters:
+    //   rdi = x coordinate on screen
+    //   rsi = y coordinate on screen
+    //   rdx = image width in pixels
+    //   r10 = image height in pixels
+    //   r8  = pointer to packed RGB byte buffer
+    //   r9  = byte length of buffer
+    //
+    // Returns:
+    //   rax = 0 on success,
+    //         or error / ignored on invalid arguments:
+    //           - zero width or height
+    //           - dimension or byte-length overflow / too small
+    //           - invalid or out-of-range user pointer
+    noinline fn sysDrawImage(ctx: *InterruptContext) void {
+        ctx.rax = std.math.maxInt(u64);
+        const x: u32 = @truncate(ctx.rdi);
+        const y: u32 = @truncate(ctx.rsi);
+        const w: u32 = @truncate(ctx.rdx);
+        const h: u32 = @truncate(ctx.r10);
+        const ptr: u64 = ctx.r8;
+        const len: usize = @intCast(ctx.r9);
+
+        if (w == 0 or h == 0) return;
+
+        const px_mul = @mulWithOverflow(@as(usize, w), @as(usize, h));
+        if (px_mul[1] != 0) return;
+        const req_bytes = @mulWithOverflow(px_mul[0], @as(usize, 3));
+        if (req_bytes[1] != 0 or len < req_bytes[0]) return;
+
+        //const end_add = @addWithOverflow(ptr, @as(u64, len));
+        //if (end_add[1] != 0) return;
+
+        if (manager.tasks[manager.current_task_idx]) |*t| {
+            if (resolveUserRange(t, ptr, len)) |slice| {
+                fb.drawImage(x, y, w, h, slice);
+                ctx.rax = 0;
+            }
+        }
+    }
     /// System-call dispatcher for interrupt vector 0x80.
     ///
     /// Receives a saved interrupt context, performs the requested
@@ -686,7 +1118,8 @@ pub const Scheduler = struct {
                 }
 
                 const next_idx = manager.pickNextTask();
-
+                const next_ptr = &manager.tasks[next_idx].?;
+                switchAddressSpace(next_ptr);
                 manager.current_task_idx = next_idx;
                 manager.tasks[next_idx].?.state = .Running;
 
@@ -723,6 +1156,7 @@ pub const Scheduler = struct {
                     }
 
                     serial.writeString("SYS1: rejected bad buffer\n");
+
                     return stack_ptr;
                 };
 
@@ -739,7 +1173,6 @@ pub const Scheduler = struct {
 
                 return stack_ptr;
             },
-
             // -----------------------------------------------------------------
             //  SYSCALL 2 - GET_SCRATCH_BYTE
             // -----------------------------------------------------------------
@@ -881,7 +1314,7 @@ pub const Scheduler = struct {
 
                 const buf: []u8 = blk: {
                     if (manager.tasks[manager.current_task_idx]) |*t| {
-                        if (resolveUserRange(t, ctx.rdi, len)) |b| {
+                        if (resolveUserWritable(t, ctx.rdi, len)) |b| {
                             break :blk b;
                         }
                     }
@@ -915,6 +1348,36 @@ pub const Scheduler = struct {
                 return Scheduler.preempt_handler(stack_ptr);
             },
 
+            // -----------------------------------------------------------------
+            // SYSCALL 8 - OPEN FILE
+            // -----------------------------------------------------------------
+            //
+            8 => {
+                sysOpen(ctx);
+                return stack_ptr;
+            },
+            // -----------------------------------------------------------------
+            // SYSCALL 9 - READ FILE
+            // -----------------------------------------------------------------
+            9 => {
+                sysRead(ctx);
+                return stack_ptr;
+            },
+            // -----------------------------------------------------------------
+            // SYSCALL 10 - CLOSE FILE
+            // -----------------------------------------------------------------
+            10 => {
+                sysClose(ctx);
+                return stack_ptr;
+            },
+            // -----------------------------------------------------------------
+            // SYSCALL 11 - DRAW IMAGE
+            // -----------------------------------------------------------------
+            //
+            11 => {
+                sysDrawImage(ctx);
+                return stack_ptr;
+            },
             // Unknown syscall.
             //
             // Ignored safely to preserve system stability.
@@ -934,3 +1397,61 @@ pub const Scheduler = struct {
 /// Initialised during boot and referenced by interrupt handlers,
 /// task-management code, and system-call dispatch.
 pub var manager: Scheduler = undefined;
+
+/// Open files, indexed by task slot (the index into manager.tasks).
+var open_files: [config.scheduler.max_tasks][MAX_FDS]OpenFile = @splat(@splat(.{}));
+
+/// Switch the active address space to match `task` if needed.
+///
+/// Uses `task.pml4_phys` when non-zero, otherwise falls back to the kernel's
+/// boot page table base (`memory.kernel_pml4_phys`). Masks out lower bits
+/// with `memory.PAGE_MASK` before comparing against the current `CR3` so
+/// redundant TLB flushes are avoided.
+pub fn switchAddressSpace(task: *const Task) void {
+    const target = if (task.pml4_phys != 0)
+        task.pml4_phys
+    else
+        memory.kernel_pml4_phys;
+
+    switchCr3IfNeeded(target);
+}
+
+/// Mark the current task .Dead and switch to the next runnable task.
+/// Returns the next task's saved stack pointer.
+pub fn killCurrentUserTask() usize {
+    if (manager.tasks[manager.current_task_idx]) |*curr_task| {
+        curr_task.state = .Dead;
+    }
+
+    const next_idx = manager.pickNextTask();
+    const next_task = &(manager.tasks[next_idx].?);
+
+    switchAddressSpace(next_task);
+
+    manager.current_task_idx = next_idx;
+    next_task.state = .Running;
+
+    return next_task.stack_ptr;
+}
+
+// -----------------------------------------------------------------------------
+//  HELPER COMPARES readCr3 & PAGE_MASK
+// -----------------------------------------------------------------------------
+
+/// load cr3 if it differs from the current value; ignores 0
+fn switchCr3IfNeeded(target_pml4: usize) void {
+    if (target_pml4 == 0) {
+        serial.writeString("cr3: no target PML4\n");
+        return;
+    }
+
+    const current = memory.readCr3();
+    if ((target_pml4 & memory.PAGE_MASK) != (current & memory.PAGE_MASK)) {
+        memory.writeCr3(target_pml4);
+    }
+}
+
+/// Mark every descriptor of a task slot as closed.
+pub fn clearFds(slot: usize) void {
+    open_files[slot] = @splat(.{});
+}

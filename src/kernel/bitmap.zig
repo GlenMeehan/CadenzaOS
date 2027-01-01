@@ -177,6 +177,23 @@ fn isUsed(page_index: usize) bool {
     return (bitmap[byte_index] & mask) != 0;
 }
 
+/// Return the number of currently free 4 KiB frames in the managed range.
+/// This will be used to check there is no leakage of frames resulting from
+/// create, populate and destroy phases
+/// This visits every page and will be slow so is only suitable for tests and diagnostics, not for regular calls
+pub fn freeFrameCount() usize {
+    var count: usize = 0;
+    var page_index: usize = 0;
+
+    while (page_index < total_pages) : (page_index += 1) {
+        if (!isUsed(page_index)) {
+            count += 1;
+        }
+    }
+
+    return count;
+}
+
 /// Allocate a single 4 KiB physical frame.
 ///
 /// Returns the frame's physical base address, or null if no free

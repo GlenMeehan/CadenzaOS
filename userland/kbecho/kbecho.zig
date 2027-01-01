@@ -29,10 +29,10 @@ fn printString(msg: []const u8, colour: u64) void {
         \\ int $0x80
         :
         : [rax] "{rax}" (@as(u64, 1)),
-                  [rdi] "{rdi}" (@as(u64, @intFromPtr(msg.ptr))),
-                  [rsi] "{rsi}" (@as(u64, msg.len)),
-                  [rdx] "{rdx}" (colour),
-                  : .{ .memory = true });
+          [rdi] "{rdi}" (@as(u64, @intFromPtr(msg.ptr))),
+          [rsi] "{rsi}" (@as(u64, msg.len)),
+          [rdx] "{rdx}" (colour),
+        : .{ .memory = true });
 }
 
 /// Syscall 6: non-blocking read. Returns the number of bytes stored in
@@ -42,10 +42,10 @@ fn readInput(buf: []u8) u64 {
     asm volatile (
         \\ int $0x80
         : [ret] "={rax}" (count),
-                  : [rax] "{rax}" (@as(u64, 6)),
-                  [rdi] "{rdi}" (@as(u64, @intFromPtr(buf.ptr))),
-                  [rsi] "{rsi}" (@as(u64, buf.len)),
-                  : .{ .memory = true });
+        : [rax] "{rax}" (@as(u64, 6)),
+          [rdi] "{rdi}" (@as(u64, @intFromPtr(buf.ptr))),
+          [rsi] "{rsi}" (@as(u64, buf.len)),
+        : .{ .memory = true });
     return count;
 }
 
@@ -55,8 +55,8 @@ fn yieldCpu() void {
     asm volatile (
         \\ int $0x80
         : [ret] "={rax}" (ret),
-                  : [rax] "{rax}" (@as(u64, 7)),
-                  : .{ .memory = true });
+        : [rax] "{rax}" (@as(u64, 7)),
+        : .{ .memory = true });
 }
 
 /// Syscall 0: exit.
@@ -80,8 +80,8 @@ comptime {
         \\.long 0x505A4443
         \\.short 1
         \\.short 0
-        \\.long _start
-        \\.long _image_end
+        \\.long _entry_offset
+        \\.long _image_size
         \\.previous
     );
 }

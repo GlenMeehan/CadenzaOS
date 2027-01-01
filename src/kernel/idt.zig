@@ -17,6 +17,9 @@
 //
 const vga = @import("vga.zig");
 const conv = @import("convert.zig");
+const serial = @import("drivers/serial.zig");
+const scheduler = @import("scheduler.zig");
+const memory = @import("memory.zig");
 
 extern fn load_idt(ptr: *const IDTR) void;
 
@@ -124,7 +127,7 @@ fn setIDTEntry(index: u8, handler: u64, selector: u16, flags: u8, ist: u8) void 
 /// Installs handlers for the most common processor exceptions and
 /// then activates the completed table using the lidt instruction.
 pub fn init() void {
-    const cs_selector: u16 = 0x08; // Kernel code segment selector
+    const cs_selector: u16 = 0x18; // 64-bit kernel code segment (0x08 is the 32-bit one)
     const flags: u8 = 0x8E; // Present, Ring 0, interrupt gate
 
     // Register exception handlers for selected CPU fault vectors.
@@ -156,8 +159,9 @@ pub fn init() void {
 ///
 /// Called after the assembly exception stubs have converted CPU-
 /// specific exception state into a common (vector, error_code) form.
-fn exceptionHandler(num: u64, error_code: u64) noreturn {
+fn exceptionHandler(num: u64, error_code: u64, cs: u64, rip: u64) noreturn {
     vga.clearScreen(15, 4);
+    const cr2 = memory.readCr2();
 
     var buf: [16]u8 = undefined;
 
@@ -170,6 +174,19 @@ fn exceptionHandler(num: u64, error_code: u64) noreturn {
 
     vga.writeStringAt(15, 0, "Error code: ", 0x0F, 0x04);
     vga.writeStringAt(15, 12, conv.toHex(u64, error_code, &buf), 0x0F, 0x04);
+
+    var bufcs: [16]u8 = undefined;
+    serial.writeString("EXC vec=");
+    serial.writeString(conv.toHex(u64, num, bufcs[0..]));
+    serial.writeString(" err=");
+    serial.writeString(conv.toHex(u64, error_code, bufcs[0..]));
+    serial.writeString(" cs=");
+    serial.writeString(conv.toHex(u64, cs, bufcs[0..]));
+    serial.writeString(" rip=");
+    serial.writeString(conv.toHex(u64, rip, bufcs[0..]));
+    serial.writeString(" cr2=");
+    serial.writeString(conv.toHex(u64, cr2, bufcs[0..]));
+    serial.writeString("\n");
 
     while (true) {
         asm volatile ("cli; hlt");
@@ -202,14 +219,50 @@ extern fn exception14_asm() void;
 
 /// Entry point invoked by assembly exception handlers.
 ///
-/// The stack pointer references a small structure constructed by the
-/// assembly stubs containing the exception vector followed by the
-/// associated error code.
-pub export fn exceptionHandlerWrapper(stack_ptr: u64) noreturn {
-    const num_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 0));
-    const err_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 8));
+/// `stack_ptr` is the stack pointer that exception_common passes in. It
+/// points at the saved r11, the lowest of the nine registers pushed by
+/// the stub. Above those registers (offsets from stack_ptr):
+///
+///     +72   exception vector
+///     +80   error code (the CPU's, or a dummy 0)
+///     +88   RIP  \
+///     +96   CS    |  frame pushed by the CPU
+///     +104  RFLAGS|
+///     +112  RSP   |
+///     +120  SS   /
+///
+/// If the stub's pushes or alignment padding change, these offsets change
+/// with them.
+pub export fn exceptionHandlerWrapper(stack_ptr: u64) u64 {
+    const cr2 = memory.readCr2();
+    const num_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 72));
+    const err_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 80));
+    const cs_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 96));
+    const rip_ptr = @as(*const u64, @ptrFromInt(stack_ptr + 88));
 
-    exceptionHandler(num_ptr.*, err_ptr.*);
+    const vec = num_ptr.*;
+    const err = err_ptr.*;
+    const rip = rip_ptr.*;
+    const cs = cs_ptr.*;
+    if ((cs & 3) == 3) {
+        var bufcs: [16]u8 = undefined;
+        serial.writeString("USER FAULT vec=");
+        serial.writeString(conv.toHex(u64, vec, bufcs[0..]));
+        serial.writeString(" err=");
+        serial.writeString(conv.toHex(u64, err, bufcs[0..]));
+        serial.writeString(" cs=");
+        serial.writeString(conv.toHex(u64, cs, bufcs[0..]));
+        serial.writeString(" rip=");
+        serial.writeString(conv.toHex(u64, rip, bufcs[0..]));
+        if (vec == 0xE) {
+            serial.writeString(" cr2=");
+            serial.writeString(conv.toHex(u64, cr2, bufcs[0..]));
+        }
+        serial.writeString("\n");
+        return scheduler.killCurrentUserTask();
+    }
+
+    exceptionHandler(num_ptr.*, err_ptr.*, cs, rip_ptr.*); // kernel fault: still halts
 }
 
 // -----------------------------------------------------------------------------
@@ -219,6 +272,15 @@ pub export fn exceptionHandlerWrapper(stack_ptr: u64) noreturn {
 /// Install a standard interrupt gate using the default IST entry.
 pub fn setGate(vector: u8, handler_addr: u64) void {
     setGateIst(vector, handler_addr, 0);
+}
+
+/// Install an interrupt gate that ring 3 code may invoke with int.
+/// Handler still runs in ring 0. Use only for the syscall vector.
+pub fn setUserGate(vector: u8, handler_addr: u64) void {
+    const cs_selector: u16 = 0x18;
+    const flags: u8 = 0xEE;
+
+    setIDTEntry(vector, handler_addr, cs_selector, flags, 0);
 }
 
 /// Install an interrupt gate with an explicitly specified Interrupt

@@ -17,11 +17,12 @@ The kernel observes and models user and program behaviour in real time, flags an
 
 CadenzaOS is an early research project. Please read this before you try it.
 
-- **QEMU:** boots to the shell. Every push is built from a clean checkout and booted headless in QEMU by CI, which checks that the shell prompt appears.
+- **QEMU:** boots to the shell. Every push is built from a clean checkout, and CI runs the smoke test in QEMU.
 - **Demo video** (recorded in QEMU; the OS also boots on a Dell OptiPlex 3020): https://youtube.com/watch?v=LTsystljoQM
 - **Real hardware:** it boots to the shell on one tested machine, a Dell OptiPlex 3020 (legacy BIOS, SATA controller set to ATA/IDE mode in the BIOS). AHCI mode and UEFI are not supported. The Dell's keyboard is a USB keyboard; the kernel ignores the spurious second keyboard interrupt that machine raises. It has not been tested on any other hardware, so treat QEMU as the supported way to run CadenzaOS. See [docs/REAL_HARDWARE.md](docs/REAL_HARDWARE.md) for how to run it on a real machine.
-- **No memory protection:** programs run in ring 0 in the kernel's address space. The behavioural-security features observe and flag, but they cannot yet contain a misbehaving program, and a buggy or hostile program can overwrite kernel memory. Privilege separation is Phase 8.
-- **Small syscall surface:** programs can exit, print text or a character, use a shared scratch page, read keyboard input without blocking, and yield the CPU. There is no file or process API yet.
+- **Partial memory protection:** programs that opt in run in ring 3 in their own address space, and a fault kills only that program. Other programs still run in ring 0 and can overwrite kernel memory. The behavioural-security features observe and flag, but do not yet contain anything.
+- **Small syscall surface:** Programs can exit, print, read the keyboard, yield, read files in the root directory and draw images. There is no process API yet.
+- **Floating point:** SSE registers are not saved on interrupts or task switches, so programs that use floating point may compute wrong values.
 
 ## ✨ What makes CadenzaOS different
 
@@ -48,7 +49,7 @@ The following work today in QEMU (and, except where noted, on the Dell):
 - Dedicated interrupt stack (TSS / IST) for timer, keyboard and mouse interrupts
 - ATA PIO disk driver (read/write, LBA28), which finds a native-mode IDE controller through PCI and otherwise uses the legacy ports
 - PS/2 keyboard and mouse packet drivers with scan code translation and packet parsing
-- VGA text mode driver (80×25) and VESA framebuffer driver (1024×768×32bpp)
+- VGA text mode driver (80×25) and VESA framebuffer driver (32bpp)
 - Serial port output (COM1, 38400 baud) mirrored alongside VGA/framebuffer
 - Physical frame allocator (`frame_allocator.zig`) and page manager (`page_allocator.zig`) with explicit reserved ranges for all kernel structures
 
@@ -79,6 +80,11 @@ The following work today in QEMU (and, except where noted, on the Dell):
   - 5: INCREMENT_SCRATCH_BYTE (atomic read-modify-write)
   - 6: READ (buffer pointer + capacity; returns the number of bytes stored in rax, 0 if no key is waiting, or all ones if the buffer is rejected; never blocks)
   - 7: YIELD (give up the rest of the time slice)
+  - 8: OPEN_FILE (Opens a file and returns a descriptor for the current task)
+  - 9: READ_FILE (Reads bytes from an open file descriptor into a user buffer)
+  - 10: CLOSE_FILE (Closes an open file descriptor for the current task)
+  - 11: DRAW_IMAGE (Draws a raw 24-bit RGB image buffer onto the framebuffer at the requested position, clipping to screen bounds)  
+- Ring 3 programs can only pass addresses in their own image or stack, and read buffers must be on the stack.
 
 ## 🛠 Building
 
@@ -103,7 +109,7 @@ cd CadenzaOS
 ./build.sh
 ```
 
-`./build.sh` assembles the bootloader, compiles the kernel and the demo programs, links everything, creates a 10MB disk image, and launches QEMU. You should see the splash screen followed by a `Cadenza />` prompt.
+`./build.sh` assembles the bootloader, compiles the kernel and the demo programs, links everything, creates a 14MB disk image, and launches QEMU. You should see the splash screen followed by a `Cadenza />` prompt.
 
 ```bash
 # Run without rebuilding (preserves filesystem state)
@@ -138,9 +144,13 @@ tail -f serial.log
 
 Programs live in `userland/`, one directory per program (`<name>.zig` plus `linker.ld`). `./build.sh` builds every one, packs them into a single bundle, and stages it on the disk image. The kernel installs each into CodaFS on the first boot of a fresh image. The demo programs are:
 
-- `prog1`: prints its arguments and uses the scratch page
-- `hello`: a minimal example
-- `kbecho`: reads the keyboard with the read and yield syscalls
+- `crash`: tests the ring 3 path with a program that will fail.
+- `fractals`: draws a 320×200 Mandelbrot set.
+- `hello`: a minimal example.
+- `kbecho`: reads the keyboard with the read and yield syscalls.
+- `prog1`: prints its arguments and uses the scratch page.
+- `readtest`: tests open, read and close from ring 3.
+
 
 Run one from the shell:
 
@@ -165,7 +175,7 @@ CadenzaOS/
 │       ├── inputs/       keyboard handling
 │       ├── ui/           prompt
 │       └── ...           memory, scheduler, shell, syscalls, PCI, APIC and more
-├── userland/             demo programs: prog1, hello, kbecho
+├── userland/             demo programs: crash, fractals, hello, kbecho, prog1, readtest 
 ├── tools/pack.sh         packs the programs into the disk bundle
 ├── tests/smoke.sh        headless QEMU smoke test used by CI
 ├── docs/                 LAYOUT.md, REAL_HARDWARE.md, RELEASE_NOTES.md and design notes
@@ -200,7 +210,7 @@ Detailed OS-level planning lives in [ROADMAP.md](ROADMAP.md). The phases below a
 - Clean task exit and physical frame reclamation
 
 ### ✅ Phase 5: Display and modern interrupts
-- VESA framebuffer driver (1024×768×32bpp) with bitmap font renderer
+- VESA framebuffer driver (32bpp) with bitmap font renderer
 - Migration to Local APIC and I/O APIC for timer, keyboard, and mouse interrupts
 - Dedicated interrupt stack via the TSS
 - Legacy 8259 PIC fallback support via config flags
@@ -210,8 +220,8 @@ Detailed OS-level planning lives in [ROADMAP.md](ROADMAP.md). The phases below a
 - Stateful PS/2 mouse driver with screen coordinate clamping
 - Mouse-driven text selection, highlighting, and clipboard buffer
 - Terminal paste functionality via PS/2 injection
-- VESA mode hardware compatibility and rendering performance
-- ✅ Reach the shell on real hardware (OptiPlex 3020), booting from the internal disk
+- ✅VESA mode hardware compatibility and rendering performance
+- ✅Reach the shell on real hardware (OptiPlex 3020), booting from the internal disk
 
 ### 📋 Phase 7: Behavioural security
 - Extend modelling from command sequences to per-program syscall patterns
@@ -219,8 +229,8 @@ Detailed OS-level planning lives in [ROADMAP.md](ROADMAP.md). The phases below a
 - Richer Conductor states and policy responses
 - Formal documentation of the behavioural security model
 
-### 📋 Phase 8: Privilege separation
-- Per-task virtual address spaces
+### 🔄 Phase 8: Privilege separation
+- ✅Per-task virtual address spaces
 - Ring 3 user mode with enforced privilege boundary
 - Proper syscall gate (SYSCALL/SYSRET or privilege-checked interrupts)
 - Memory protection between tasks
@@ -229,7 +239,7 @@ Detailed OS-level planning lives in [ROADMAP.md](ROADMAP.md). The phases below a
 - Graphical desktop environment leveraging VESA framebuffer and mouse drivers
 - Package/binary management for installing programs into CodaFS
 - Network stack (minimal, educational)
-- Extended syscall suite: file I/O, input, IPC, timer events
+- Extended syscall suite: file writing, IPC, timer events (file reading and keyboard input already work)
 
 ## 🤝 Contributing
 

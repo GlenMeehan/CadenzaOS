@@ -197,24 +197,40 @@ fn scroll() void {
     const copy_size = copy_height * fb_stride;
     const src_offset = font.GLYPH_HEIGHT * fb_stride;
 
-    // Temporarily obtain a non-volatile view so bulk memory
-    // operations can be performed efficiently.
+    // Obtain a non-volatile view of the framebuffer.
     const raw_fb = @as([*]u8, @ptrCast(@volatileCast(fb_ptr)));
 
-    // Define the destination and source framebuffer regions.
-    const dest_slice = raw_fb[0..copy_size];
-    const src_slice = raw_fb[src_offset .. src_offset + copy_size];
+    // Ensure the regions are aligned for 64-bit operations.
+    std.debug.assert(copy_size % 8 == 0);
+    std.debug.assert(src_offset % 8 == 0);
 
-    // Move the framebuffer contents upward. @memmove() is required
-    // because the source and destination ranges overlap.
-    @memmove(dest_slice, src_slice);
+    // Copy upwards using 64-bit words.
+    // Forward copying is safe because destination < source.
+    const dst64: [*]u64 = @ptrCast(@alignCast(raw_fb));
+    const src64: [*]const u64 = @ptrCast(@alignCast(raw_fb + src_offset));
+
+    const copy_words = copy_size / 8;
+
+    var i: usize = 0;
+    while (i < copy_words) : (i += 1) {
+        dst64[i] = src64[i];
+    }
 
     // Clear the newly exposed bottom text row.
     const clear_start = (rows - 1) * font.GLYPH_HEIGHT * fb_stride;
     const clear_size = font.GLYPH_HEIGHT * fb_stride;
-    const clear_slice = raw_fb[clear_start .. clear_start + clear_size];
 
-    @memset(clear_slice, 0);
+    std.debug.assert(clear_size % 8 == 0);
+
+    const clear64: [*]u64 =
+        @ptrCast(@alignCast(raw_fb + clear_start));
+
+    const clear_words = clear_size / 8;
+
+    var j: usize = 0;
+    while (j < clear_words) : (j += 1) {
+        clear64[j] = 0;
+    }
 }
 
 /// Write a single character at the current cursor position.
@@ -380,14 +396,24 @@ pub fn drawRectOutline(x: u32, y: u32, width: u32, height: u32, color: u32) void
 ///
 /// The input buffer is expected to contain tightly packed RGB triplets
 /// in row-major order.
+/// Clips image if overflows passed end of row.
 pub fn drawImage(x: u32, y: u32, img_width: u32, img_height: u32, data: []const u8) void {
-    const expected_len: usize = @as(usize, img_width) * @as(usize, img_height) * 3;
-    if (data.len < expected_len) return;
+    const pixel_count = @mulWithOverflow(@as(usize, img_width), @as(usize, img_height));
+    if (pixel_count[1] != 0) return;
+
+    const expected_len = @mulWithOverflow(pixel_count[0], @as(usize, 3));
+    if (expected_len[1] != 0 or data.len < expected_len[0]) return;
+
+    // Skip if completely outside framebuffer
+    if (x >= fb_width or y >= fb_height) return;
+
+    const max_w: u32 = @min(img_width, fb_width - x);
+    const max_h: u32 = @min(img_height, fb_height - y);
 
     var py: u32 = 0;
-    while (py < img_height) : (py += 1) {
+    while (py < max_h) : (py += 1) {
         var px: u32 = 0;
-        while (px < img_width) : (px += 1) {
+        while (px < max_w) : (px += 1) {
             const idx: usize =
                 @as(usize, py) * @as(usize, img_width) * 3 +
                 @as(usize, px) * 3;

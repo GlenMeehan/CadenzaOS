@@ -84,6 +84,17 @@ check_count() {
     fi
 }
 
+# wait_prompt <byte-offset> <seconds>: waits for a new "Cadenza />" after the offset.
+wait_prompt() {
+    local i
+    for i in $(seq 1 "$2"); do
+        tail -c +"$(( $1 + 1 ))" "$LOG" | grep -aq -- "Cadenza />" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+
 press() {
     echo "sendkey $1" >&3
     sleep 0.2
@@ -146,16 +157,31 @@ sleep 1
 check_count "hello is installed once" "\[FILE\] hello" 1 "$mark"
 check_count "kbecho is installed once" "\[FILE\] kbecho" 1 "$mark"
 check_count "prog1 is installed once" "\[FILE\] prog1" 1 "$mark"
+check_count "fractals is installed once" "\[FILE\] fractals" 1 "$mark"
 
 type_line "spawn prog1 hello"
 check "spawn passes arguments" "arg: hello" "$CMD_TIMEOUT"
 type_line "spawn hello"
 check "second program installed and runs" "Hello from hello!" "$CMD_TIMEOUT"
+type_line "spawn fractals"
+check "fractals runs and completes" "Mandelbrot calculation complete" "$CMD_TIMEOUT"
+check "fractals runs in ring 3" "Ring: 3" "$CMD_TIMEOUT"
+
+# A ring 3 program that reads a kernel address must be killed on its own.
+# The kernel logs USER FAULT, the shell prompt returns, and later commands work.
+mark=$(stat -c %s "$LOG")
+type_line "spawn crash"
+check "ring 3 fault is caught" "USER FAULT" "$CMD_TIMEOUT"
+sleep 2
+check_count "prompt returns after the fault" "Cadenza />" 1 "$mark"
+
+mark=$(stat -c %s "$LOG")
+type_line "ls"
+sleep 3
+check_count "shell still lists files after the fault" "\[FILE\] fractals" 1 "$mark"
 
 type_line "touch smokef"
 sleep 2
-
-
 
 type_line "del smokef"
 check "del asks for confirmation" "SAFETY" "$CMD_TIMEOUT"
@@ -172,8 +198,14 @@ check "read-test program started" "kbecho ready" "$CMD_TIMEOUT"
 type_line "abc"
 check "read syscall delivers typed input" "got: abc" "$CMD_TIMEOUT"
 
+wait_prompt "$mark" "$CMD_TIMEOUT" || fail "shell prompt did not return after kbecho"
+sleep 1
+
 type_line "spawn prog1 again"
 check "system still runs programs after del" "arg: again" "$CMD_TIMEOUT"
+
+type_line "spawn readtest"
+check "file open, read and close work" "readtest: PASS" "$CMD_TIMEOUT"
 
 # Directory entries beyond the first block. The root directory holds about
 # five entries per block and prog1, hello and kbecho already use three, so

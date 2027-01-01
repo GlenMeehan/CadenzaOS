@@ -37,6 +37,8 @@ const bitmap = @import("bitmap.zig");
 const memory = @import("memory.zig");
 const serial = @import("drivers/serial.zig");
 const binfmt = @import("binfmt.zig");
+const address_space = @import("address_space.zig");
+const fs_access = @import("fs_access.zig");
 
 // --------------------------------
 // Task registry
@@ -232,6 +234,7 @@ fn getCmdId(name: []const u8) conf.CommandID {
 /// enables interrupts, and enters the main command-processing loop.
 pub fn run(fs: *CodaFs, allocator: std.mem.Allocator) void {
     g_fs = fs;
+    fs_access.fs = fs;
     g_allocator = allocator;
 
     // Connect the Conductor to the live filesystem policy.
@@ -1937,6 +1940,59 @@ fn cmd_spawn(args: [][]const u8) void {
             return;
         };
 
+        if ((hdr.flags & binfmt.FLAG_USER_MODE) != 0) {
+            // 1. createAddressSpace
+            const pml4_phys = address_space.createAddressSpace() catch |err| {
+                serial.writeString("SPAWN: createAddressSpace failed: ");
+                serial.writeString(@errorName(err));
+                serial.writeString("\n");
+                bitmap.freeContiguous(frame1, frames_needed);
+                asm volatile ("sti");
+                return;
+            };
+            // 2. mapUserImage
+            address_space.mapUserImage(pml4_phys, frame1, frames_needed) catch |err| {
+                serial.writeString("SPAWN: mapUserImage failed: ");
+                serial.writeString(@errorName(err));
+                serial.writeString("\n");
+                address_space.destroyAddressSpace(pml4_phys);
+                bitmap.freeContiguous(frame1, frames_needed);
+                asm volatile ("sti");
+                return;
+            };
+            // 3. mapUserStack
+            const stack_phys = address_space.mapUserStack(pml4_phys) catch |err| {
+                serial.writeString("SPAWN: mapUserStack failed: ");
+                serial.writeString(@errorName(err));
+                serial.writeString("\n");
+                address_space.destroyAddressSpace(pml4_phys);
+                bitmap.freeContiguous(frame1, frames_needed);
+                asm volatile ("sti");
+                return;
+            };
+            // 4. registerUserTask
+            const task_id = scheduler.manager.registerUserTask(
+                code_mem_slice,
+                frame1,
+                0x10,
+                pml4_phys,
+                stack_phys,
+                address_space.USER_STACK_FRAMES,
+            ) catch |err| {
+                serial.writeString("SPAWN: registerUserTask failed: ");
+                serial.writeString(@errorName(err));
+                serial.writeString("\n");
+                bitmap.freeContiguous(stack_phys, address_space.USER_STACK_FRAMES);
+                address_space.destroyAddressSpace(pml4_phys);
+                bitmap.freeContiguous(frame1, frames_needed);
+                asm volatile ("sti");
+                return;
+            };
+            asm volatile ("sti");
+            waitForForegroundTask(task_id);
+            return;
+        }
+
         // Convert entry_offset into an executable function pointer.
         const entry_fn: *const fn () callconv(.c) void =
             @ptrFromInt(
@@ -1945,9 +2001,7 @@ fn cmd_spawn(args: [][]const u8) void {
             );
 
         // Hand the program over to the scheduler.
-        serial.writeString(
-            "SPAWN-F: calling registerDynamicTask\n",
-        );
+        serial.writeString("SPAWN-F: calling registerDynamicTask\n");
 
         const slot = scheduler.manager.registerDynamicTask(
             entry_fn,
@@ -1955,12 +2009,7 @@ fn cmd_spawn(args: [][]const u8) void {
             frame1,
             args[1..],
         ) catch |e| {
-            vga.writeString(
-                "Error: spawn rejected: ",
-                12,
-                0,
-            );
-
+            vga.writeString("Error: spawn rejected: ", 12, 0);
             vga.writeString(@errorName(e), 12, 0);
             vga.putChar('\n', 12, 0);
 
@@ -1970,12 +2019,7 @@ fn cmd_spawn(args: [][]const u8) void {
             return;
         };
 
-        vga.writeString(
-            "Spawned dynamic disk task: ",
-            10,
-            0,
-        );
-
+        vga.writeString("Spawned dynamic disk task: ", 10, 0);
         vga.writeString(task_name, 10, 0);
         vga.writeString("\n", 10, 0);
 
@@ -1996,12 +2040,7 @@ fn cmd_spawn(args: [][]const u8) void {
 
         asm volatile ("sti");
 
-        vga.writeString(
-            "Error: Unknown task or file '",
-            12,
-            0,
-        );
-
+        vga.writeString("Error: Unknown task or file '", 12, 0);
         vga.writeString(task_name, 12, 0);
         vga.writeString("'\n", 12, 0);
     }
