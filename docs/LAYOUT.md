@@ -23,7 +23,7 @@ Sector numbers here are **absolute** (from the start of the image).
 | 8192 to 8447    | 256 sectors              | Raw app staging area (program bundle) | `APP_LBA_START`, `APP_MAX_SECTORS`  |
 | 12288 to 28671  | 16,384 sectors (8 MiB)   | CodaFS partition                      | `PARTITION_START_LBA`               |
 
-The kernel is about 3,670 sectors today, so it has more than twice the room it needs.
+The kernel is about 3,790 sectors today, so it has more than twice the room it needs.
 Sectors 8448 to 12287 are unused.
 
 Rules that keep the regions apart:
@@ -95,7 +95,7 @@ Zero-initialised and not stored in the kernel image. The main items in `kernel.z
 | `heap_buffer`     | 10 MiB  | Backing store for the kernel allocator (`fba`, a `FixedBufferAllocator`) |
 | `kmain_stack`     | 16 KiB  | Permanent boot stack                                                 |
 | `shell_stack_buf` | 64 KiB  | Stack the shell runs on after the stack switch                       |
-| `ring0_stack`     | 16 KiB  | Kernel stack the CPU switches to on a trap from ring 3 (`rsp0` in the TSS) |
+| `ring0_stack`     | 64 KiB  | Kernel stack the CPU switches to on a trap from ring 3 (`rsp0` in the TSS) |
 | `fs_global`       |         | The mounted filesystem                                               |
 
 The kernel allocator is a fixed-buffer allocator: it can only hand out and free from
@@ -126,6 +126,13 @@ Reserved from the allocator at startup (`kernel.zig`, using `markUsedRange`):
 
 A program whose header sets `FLAG_USER_MODE` (flags bit 0, `binfmt.zig`) runs in ring 3 in
 its own address space. Programs without the flag still run in ring 0.
+
+Syscalls accept addresses from a ring 3 task only inside its program image or
+user stack (`resolveUserRange`). Buffers the kernel writes into (keyboard and
+file reads) must be on the user stack. Programs have no writable globals or
+`.bss`.
+
+SSE registers are not saved on interrupts or task switches.
 
 Each ring 3 task has its own PML4 (`address_space.createAddressSpace`):
 
@@ -162,7 +169,7 @@ and halts.
 | Shell (`shell_stack_buf`)     | 64 KiB                          | kernel image, zero-initialised                            |
 | Task kernel stack (`stack_mem`) | 32 KiB (`TASK_STACK_PAGES = 8`) | Frame allocator, one per spawned program                  |
 | User stack                    | 16 KiB (4 pages)                | Frame allocator, mapped at `USER_STACK_BASE`              |
-| `ring0_stack`                 | 16 KiB                          | `.bss`, used for traps from ring 3                        |
+| `ring0_stack`                 | 64 KiB                          | `.bss`, used for traps from ring 3                        |
 | IST1 interrupt stack          | 32 KiB                          | Physical `0x20000` region                                 |
 
 **Layout of a task's kernel stack** (`stack_mem`, high addresses at the top):
@@ -190,6 +197,10 @@ address space, so the program cannot change its own saved CS, RIP or RSP.
 
 The shell stack was once 16 KiB, which sat directly above the kernel allocator object in memory
 and overflowed into it. The size and the zero-initialised placement are deliberate.
+
+There are no guard pages, so a stack overflow silently corrupts whatever is
+below. Keep large syscall handlers in their own `noinline` functions:
+`syscall_handler` once needed 36 KiB and overwrote program memory.
 
 ## Interrupts
 

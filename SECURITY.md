@@ -10,21 +10,26 @@ Only the latest release and the `dev` branch are supported. Fixes are made on
 
 | Version | Supported |
 |---|---|
-| 0.7.x (latest) | ✅ |
+| 0.9.x (latest) | ✅ |
 | `dev` branch | ✅ |
 | 0.6.x and earlier | ❌ |
 
 ## Known limitations (not vulnerabilities)
 
-Everything currently runs in ring 0 with no memory protection, so a program can
-read and overwrite kernel memory. This is documented and by design until
-privilege separation (ring 3, per-process page tables) is built. A report that
-only demonstrates this is not treated as a vulnerability.
+Memory protection is partial. A program chooses ring 3 with a flag in its own
+header; without the flag it runs in ring 0 and can read and overwrite kernel
+memory. A hostile program can simply leave the flag off, so CadenzaOS should
+not be used to run untrusted programs. SSE registers are also not saved on
+interrupts or task switches.
+
+A report that only demonstrates these limitations is not treated as a
+vulnerability. A way for a ring 3 program to read or change memory it does not
+own, or to crash the kernel, is in scope.
 
 ## What is in scope
 
 - Kernel code that handles untrusted input: syscall arguments (for example,
-  pointer and length validation), the program header (`CDZP`) and bundle
+  pointer & length validation, and file & drawing syscalls), the program header (`CDZP`) and bundle
   (`CDZB`) parsers, and the CodaFS on-disk structures.
 - The build scripts and GitHub Actions workflows.
 
