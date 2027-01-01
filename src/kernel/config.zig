@@ -218,7 +218,7 @@ pub var kernel_allocator: std.mem.Allocator = undefined;
 /// Kernel semantic version information.
 pub const Version = struct {
     pub const major: u32 = 0;
-    pub const minor: u32 = 8;
+    pub const minor: u32 = 9;
     pub const patch: u32 = 0;
 };
 
