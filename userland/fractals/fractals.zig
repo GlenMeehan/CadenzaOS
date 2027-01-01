@@ -73,6 +73,76 @@ fn exitTask() noreturn {
 }
 
 // -----------------------------------------------------------------------------
+//  MANDELBROT & PALETTE HELPERS
+// -----------------------------------------------------------------------------
+
+const IMG_W: usize = 320;
+const IMG_H: usize = 200;
+const MAX_ITER: u32 = 64;
+const ORIGIN_X: u64 = 100;
+const ORIGIN_Y: u64 = 100;
+
+const Palette = enum {
+    default,
+    ember,
+    ocean,
+    emerald,
+};
+
+//const ACTIVE_PALETTE: Palette = .ocean;
+const ACTIVE_PALETTE: Palette = .ember;
+//const ACTIVE_PALETTE: Palette = .emerald;
+//const ACTIVE_PALETTE: Palette = .default;
+
+fn mandelbrotIter(cr: f64, ci: f64) u32 {
+    var zr: f64 = 0.0;
+    var zi: f64 = 0.0;
+    var iter: u32 = 0;
+
+    while (iter < MAX_ITER) : (iter += 1) {
+        const zr2 = zr * zr;
+        const zi2 = zi * zi;
+        if (zr2 + zi2 > 4.0) break;
+
+        zi = 2.0 * zr * zi + ci;
+        zr = zr2 - zi2 + cr;
+    }
+
+    return iter;
+}
+
+fn iterToRgb(iter: u32, palette: Palette) [3]u8 {
+    if (iter >= MAX_ITER) {
+        return .{ 0, 0, 0 };
+    }
+
+    const t: f64 = @as(f64, @floatFromInt(iter)) / @as(f64, @floatFromInt(MAX_ITER));
+
+    return switch (palette) {
+        .default => .{
+            @intFromFloat(@min(255.0, 9.0 * (1.0 - t) * t * t * t * 255.0)),
+            @intFromFloat(@min(255.0, 15.0 * (1.0 - t) * (1.0 - t) * t * t * 255.0)),
+            @intFromFloat(@min(255.0, 8.5 * (1.0 - t) * (1.0 - t) * (1.0 - t) * t * 255.0)),
+        },
+        .ember => .{
+            @intFromFloat(@min(255.0, (0.35 + 0.65 * t) * 255.0)),
+            @intFromFloat(@min(255.0, t * t * 180.0)),
+            @intFromFloat(@min(255.0, t * t * t * 90.0)),
+        },
+        .ocean => .{
+            @intFromFloat(@min(255.0, t * t * 80.0)),
+            @intFromFloat(@min(255.0, (0.2 + 0.8 * t) * 190.0)),
+            @intFromFloat(@min(255.0, (0.4 + 0.6 * t) * 255.0)),
+        },
+        .emerald => .{
+            @intFromFloat(@min(255.0, t * t * 90.0)),
+            @intFromFloat(@min(255.0, (0.3 + 0.7 * t) * 240.0)),
+            @intFromFloat(@min(255.0, t * 140.0)),
+        },
+    };
+}
+
+// -----------------------------------------------------------------------------
 //  PROGRAM ENTRY
 // -----------------------------------------------------------------------------
 
@@ -91,31 +161,42 @@ export fn _start(argc: u64, argv: [*]const [*:0]const u8) callconv(.c) void {
     printChar('0' + @as(u64, ring), COLOUR);
     printString("\n", COLOUR);
 
-    // 100 pixels * 3 bytes (R, G, B) = 300 bytes for a 1-pixel-tall row
-    const width: u64 = 100;
-    const height: u64 = 1;
-    var red_row: [300]u8 = undefined;
+    var row_buf: [IMG_W * 3]u8 = undefined;
 
-    var px: usize = 0;
-    while (px < 100) : (px += 1) {
-        red_row[px * 3 + 0] = 255;
-        red_row[px * 3 + 1] = 0;
-        red_row[px * 3 + 2] = 0;
+    const min_re: f64 = -2.2;
+    const max_re: f64 = 1.0;
+    const min_im: f64 = -1.1;
+    const max_im: f64 = 1.1;
+
+    var py: usize = 0;
+    while (py < IMG_H) : (py += 1) {
+        const fy: f64 = @as(f64, @floatFromInt(py)) / @as(f64, @floatFromInt(IMG_H - 1));
+        const ci: f64 = min_im + fy * (max_im - min_im);
+
+        var px: usize = 0;
+        while (px < IMG_W) : (px += 1) {
+            const fx: f64 = @as(f64, @floatFromInt(px)) / @as(f64, @floatFromInt(IMG_W - 1));
+            const cr: f64 = min_re + fx * (max_re - min_re);
+
+            const rgb = iterToRgb(mandelbrotIter(cr, ci), ACTIVE_PALETTE);
+            row_buf[px * 3 + 0] = rgb[0];
+            row_buf[px * 3 + 1] = rgb[1];
+            row_buf[px * 3 + 2] = rgb[2];
+        }
+
+        const rc = drawImage(
+            ORIGIN_X,
+            ORIGIN_Y + @as(u64, py),
+            @as(u64, IMG_W),
+            1,
+            row_buf[0..],
+        );
+        if (rc != 0) {
+            printString("drawImage row rejected\n", COLOUR);
+            break;
+        }
     }
 
-    // 1. Short red line at x = 100, y = 400
-    const rc1 = drawImage(100, 400, width, height, red_row[0..]);
-    if (rc1 != 0) {
-        printString("drawImage (100, 400) rejected\n", COLOUR);
-    }
-
-    // 2. Clipped red line near right edge at x = 1000, y = 400
-    const rc2 = drawImage(770, 400, width, height, red_row[0..]);
-    if (rc2 != 0) {
-        printString("drawImage (770, 400) rejected\n", COLOUR);
-    }
-
-    // Placeholder for your Mandelbrot loop...
     printString("Mandelbrot calculation complete!\n", COLOUR);
 
     exitTask();
